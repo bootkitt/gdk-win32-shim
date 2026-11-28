@@ -76,16 +76,7 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
 const CARD: &str = "VICTORY_MENU_CARD";
-const ABOUT_CARD: [&str; 3] = [
-    "AUTO READS VRAM. 8 GB: SERIES S, DLSS PERFORMANCE, FRAME GEN OFF.",
-    "12 GB: SERIES S, DLSS PERFORMANCE, FRAME GEN 2X. 16 GB: SERIES X,",
-    "1080 TO 1440, FRAME GEN 2X. RAY TRACING STAYS OFF. PICK BELOW TO CHOOSE.",
-];
-const ABOUT_MNK: [&str; 3] = [
-    "WASD MOVES. THE MOUSE LOOKS. LEFT MOUSE SHOOTS. THE CURSOR HIDES.",
-    "KEYS LIVE IN bindings.ini UNDER %LOCALAPPDATA%\\victory.",
-    "OFF KEEPS THE OLD KEYBOARD PAD, WITH NO MOUSE LOOK.",
-];
+
 
 const ITEMS: &[Item] = &[
     // The launcher's own choices. AUTO reads the card and sets the lines under it.

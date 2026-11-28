@@ -273,7 +273,7 @@ Upstream VIctory-NVIDIA figures (their measured PC): Windows 11, Ryzen 7 9800X3D
 | Device losses, crashes | none in the measured runs |
 | Before this base (Series S, 720p to 1080p by DLSS) | 15-17 frames a second in the same rooms |
 
-### This fork — measured FPS (2026-11-28)
+### This fork — measured FPS (2026-11-29)
 
 Local run on **GeForce RTX 4070 12 GB**, Series X 2560x1440, DLSS Quality,
 fault-only live log (`scripts\live-faults.ps1` / `LIVE_FAULTS.cmd`). After the
@@ -284,9 +284,11 @@ and with `CS_CollectTriangles_Meshlets` left out on wave32 hosts:
 | | |
 |---|---|
 | Cold open / first minutes | about **3–8 fps** while `making` is hundreds (driver compiling pipelines) |
-| After pipelines catch up (`making 0`) | about **24–27 fps** rendered (~37–42 ms/frame) in interior scenes |
+| Texture loading phase (first ~2 min) | about **15–16 fps** rendered; ~47–85 ms/frame (preparing thread); 28,000+ texture slots uploading (2,579 MB uploaded so far) |
+| After pipelines catch up (`making 0`) | about **24–27 fps** rendered (~37–42 ms/frame) in interior scenes; preparing thread **2.6 ms** at steady state |
 | Steady drops | about **420–470** draws/frame still dropped; with BVH off about **~1000** `CS_RaytracingResolve` leave-outs/frame are normal, plus meshlet collect on wave32 |
-| Frame generation on RTX 40 | **2x** at most (asking for 3x is clamped by the driver) |
+| Frame generation on RTX 40 | **2x** at most (asking for 3x is clamped by the driver; older Streamline SDK without state query now clamped automatically to 2x instead of erroring every frame) |
+| Cutscene texture clear time | reduced from minutes to seconds (`TEXTURE_CATCHUP=1`, `CATCHUP_DUE=64`, `STAGE_MS=128`) |
 
 `victory warm` after a play session cuts the cold stutter on the next start.
 foxhound's own 4070 SUPER numbers remain in `docs/README-foxhound.md`.

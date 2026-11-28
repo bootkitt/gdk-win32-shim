@@ -1779,17 +1779,20 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
         let mut generated = wanted.max(2) - 1;
-        if on
-            && generated > 1
-            && let Some(get_state) = functions.dlssg_get_state
-        {
-            let mut state = abi::DlssgState::default();
-            // SAFETY: a structure to fill, no options.
-            let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-            let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
-            if generated > most {
-                tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
-                generated = most;
+        if on && generated > 1 {
+            if let Some(get_state) = functions.dlssg_get_state {
+                let mut state = abi::DlssgState::default();
+                // SAFETY: a structure to fill, no options.
+                let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+                let most = if code == 0 { state.num_frames_to_generate_max.max(1) } else { 1 };
+                if generated > most {
+                    tracing::warn!(asked = generated + 1, given = most + 1, "DLSS Frame Generation: more frames asked than this card generates");
+                    generated = most;
+                }
+            } else {
+                // State query not available on this Streamline version: clamp to 1 (2x, safe for all versions).
+                tracing::warn!(asked = generated + 1, "DLSS Frame Generation: state query unavailable on this Streamline version, clamping to 2x");
+                generated = 1;
             }
         }
         options.num_frames_to_generate = generated;
