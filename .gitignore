@@ -87,3 +87,9 @@ Thumbs.db
 
 # Local live-fault / shader dump scratch (never commit dumps)
 /.temp/
+
+# Temporary build/test scratch directories
+/.tmp-bvh-test.ps1
+/.tmp-gdk-headers/
+/bindings.ini
+/crates/victory-gpu/.tmp-sizeof/

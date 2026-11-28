@@ -65,6 +65,11 @@
 //! shortcut: a page held for anything else is kept for the rest of the run.
 //! shortcut: pages a list does not name are looked at again in turn, over
 //! [`SWEEP`] frames.
+//!
+//! GDK `xg-memory-overview.md` describes XG layout engines that commit 64 KiB
+//! physical pages into reserved virtual ranges; this module tracks title pages
+//! the same size for shader address translation and fault fill, not ESRAM
+//! placement or mapping relinquish.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -832,26 +837,22 @@ impl Memory {
 const SIZES: usize = usize::MAX - (9 << 33);
 
 /// Whether a submission that asks for the sizes of structures is waited for,
-/// and landed, before the title goes on (`VICTORY_BVH_SIZES_WAIT=1`; off).
+/// and landed, before the title goes on.
 ///
-/// Off: it does not help. In run light-15, with it, 33 of 154 copies had the
-/// slot's old size still (all of them recorded one frame after the size was
-/// asked for) against 53 of 230 in light-11, 48 of 275 dynamic structures
-/// were good, and the title asks in every frame, so every frame waits (109 ms
-/// against 90). The title reads the slot before our submission of the asking
-/// list is through, or reads it for another purpose; not known.
+/// - `VICTORY_BVH_SIZES_WAIT=1`: always.
+/// - `VICTORY_BVH_SIZES_WAIT=0`: never (even with the builder on).
+/// - unset: on automatically when the builder is allowed (`builder_allowed()`).
 ///
-/// The title asks for a new structure's compacted size (a program of one
-/// thread stores it into a small buffer), reads it a frame or two later
-/// without looking whether it is there, takes memory of that size and copies
-/// the structure into it. With submissions that land up to two frames late it
-/// read what the slot held before, some other structure's size, and the copy
-/// wrote over its neighbours: of 230 such copies of run light-11, 99 were
-/// asked for two frames earlier and landed in that frame, none of those with
-/// the right size.
+/// Slot poison and an explicit post-flight size pull narrow the race; this
+/// settle is still a whole-submission wait and costly (~20 ms/frame in
+/// light-15 when the title asks every frame).
 fn sizes_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_SIZES_WAIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_BVH_SIZES_WAIT") {
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => crate::pipeline::builder_allowed(),
+    })
 }
 
 /// Whether a dispatch of the builder is its program of a structure's size:
@@ -861,6 +862,24 @@ fn asks_size(written: &[u64], constants: &[u32], threads: Option<[u32; 3]>) -> b
     threads == Some([1, 1, 1])
         && matches!(*constants, [_, hi, 1..=3, ..] if (1..0x20).contains(&hi))
         && written.first().is_some_and(|&at| crate::shadow::in_buffer(at, 1).is_some_and(|b| b.1 <= BACK))
+}
+
+/// Bytes of a compacted-size slot the builder writes.
+const SIZE_SLOT: usize = 8;
+
+/// Zeros the compacted-size qword when a size-ask is recorded (title memory
+/// and its host copy). A premature CPU read then sees 0, not a neighbour's
+/// stale size; 0 may defer the copy one frame, whereas a wrong size clobbers
+/// neighbours. No-op when the builder is not allowed.
+fn poison_compact_size(at: u64) {
+    if !crate::pipeline::builder_allowed() {
+        return;
+    }
+    let zero = [0u8; SIZE_SLOT];
+    crate::host::write_mapped(at as *mut u8, zero.as_ptr(), SIZE_SLOT);
+    if let Some(shadow) = crate::shadow::find(at, SIZE_SLOT as u64) {
+        shadow.clear_bytes(at, SIZE_SLOT);
+    }
 }
 
 /// Whether one of `lists` asks for sizes.
@@ -958,8 +977,24 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
-    if builds && sizes_wait() && asks_size(written, constants, threads) {
-        list.first_use(SIZES);
+    // Compacted-size ask: mark the list for settle when waiting, and always
+    // schedule small-buffer writeback so title CPU can see the size after land
+    // (even if this dispatch's Use::Builds { back } was false).
+    if builds && asks_size(written, constants, threads) {
+        if sizes_wait() {
+            list.first_use(SIZES);
+        }
+        if let Some(&at) = written.first()
+            && let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+            && len <= BACK
+        {
+            poison_compact_size(at);
+            m.small(list, start, len);
+            if let Some(shadow) = crate::shadow::find(at, SIZE_SLOT as u64) {
+                let offset = shadow.offset(at) as usize;
+                list.defer_size_pull(shadow, offset, SIZE_SLOT);
+            }
+        }
     }
     while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;

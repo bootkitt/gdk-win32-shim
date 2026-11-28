@@ -25,10 +25,10 @@ own count, in the opening scenes unless noted.
 
 What is known to be wrong:
 
-- **No ray tracing.** The title traces its indirect light, reflections and lamp shadows in its own compute
-  shaders. They are off (`VICTORY_BVH_BUILDER=1` turns them on: about 3 fps and a broken picture today). An
-  estimate stands in for indirect light and for reflections of opaque surfaces: rooms are lit, but reflections
-  are blurry, and in cutscenes they can still show the sky's bright colour.
+- **No ray tracing by default.** Title BVH (`XboxBvhBuilder.dll` — not GDK XDXR) is opt-in
+  (`-RayTracing` / F1 / `VICTORY_BVH_BUILDER=1`). Enabling can hang/power-off the PC while the
+  AS size race is open. Ambient estimates stand in; ~1000 resolve leave-outs/frame are normal.
+  See [docs/fork-ray-tracing.md](fork-ray-tracing.md).
 - **Left out:** the heat-haze / in-scattering pass (it smears blocks of pixels, also on water) and the decal
   heap's defragmentation (5.6 ms of GPU a frame). `VICTORY_LEAVE_OUT` names them.
 - **Hitches:** some single frames of 70-190 ms in cutscenes while the title streams.
@@ -104,6 +104,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 | `-SeriesS` | the Series S profile: 1280x720 inside, faster, softer |
 | `-Res 1080to1440` / `4k` | scene at 1080p upscaled by the title / the stock 3840x2160 output |
 | `-Build diag` | the diagnostics build |
+| `-RayTracing` | title BVH builder (unsafe / off by default) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
 
 Full screen: start the game, then run `.\scripts\fullscreen.ps1` in another window (borderless, the size of the
@@ -134,14 +135,14 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
 | `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (image patched) |
 | `VICTORY_SOFT_VIEWS` | `copies` | the title's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
-| `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
+| `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | foxhound only: big write-combined shader writes stay on the card (unset globally: ocean height maps need copy-back) |
 | `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
 | `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
 | `VICTORY_PRELUDE_UPLOADS`, `VICTORY_SHOW_NEW_LATER`, `VICTORY_TABLED_REREAD` | on | texture upload order and slot changes (flicker, device losses) |
 | `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_HEAP_SYNC_AT_SUBMIT` | on | cheaper descriptor-heap bookkeeping |
 | `VICTORY_PORT_CONSTANTS` | off | the title's constants heap read in place: less CPU, but on a 12 GB card the GPU then waits (slower overall) |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the title's own 30 fps setting patched to a higher rate |
-| `VICTORY_BVH_BUILDER` | off | the title's ray tracing (slow, broken) |
+| `VICTORY_BVH_BUILDER` | off | title BVH builder (`XboxBvhBuilder.dll`; not XDXR). Opt-in; size race can crash hosts |
 
 ## How it works, and the findings
 

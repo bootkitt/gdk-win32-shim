@@ -728,6 +728,114 @@ extern "system" fn signal2_x(
 ) -> HRESULT {
     signal(this, fence, value)
 }
+
+/// `SignalX` (`d3d12_xs.h` queue vtable 17 / abs slot 25 Scarlett): same as
+/// [`signal`]; flush flags are a console GCR detail we ignore on the host.
+extern "system" fn signal_x(
+    this: This,
+    fence: This,
+    value: u64,
+    _flush: u32,
+) -> HRESULT {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("SignalX: flush ignored on host; forwarding to Signal");
+    }
+    signal(this, fence, value)
+}
+
+/// `GetClockCalibration` (vtable 11 / abs slot 19 per `d3d12_xs.h`): forwards
+/// to the host queue when available; otherwise QPC with GPU ticks from
+/// [`TIMESTAMP_FREQUENCY`].
+extern "system" fn clock_calibration(this: This, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
+    if gpu.is_null() || cpu.is_null() {
+        return E_INVALIDARG;
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    #[cfg(windows)]
+    if let Some(host) = crate::host::host() {
+        let (mut card, mut pc) = (0u64, 0u64);
+        // SAFETY: out pointers were checked.
+        if unsafe { host.queue().GetClockCalibration(&mut card, &mut pc) }.is_ok() {
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!("GetClockCalibration: from host queue");
+            }
+            // SAFETY: checked non-null.
+            unsafe {
+                gpu.write(card);
+                cpu.write(pc);
+            }
+            let _ = this;
+            return S_OK;
+        }
+    }
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("GetClockCalibration: host queue unavailable; QPC stand-in");
+    }
+    let pc = system_timestamp();
+    let mut hz = 0i64;
+    #[cfg(windows)]
+    // SAFETY: valid out pointer.
+    unsafe {
+        windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut hz);
+    }
+    let gpu_ts = if hz > 0 {
+        pc.saturating_mul(TIMESTAMP_FREQUENCY) / hz.unsigned_abs()
+    } else {
+        0
+    };
+    // SAFETY: checked non-null.
+    unsafe {
+        gpu.write(gpu_ts);
+        cpu.write(pc);
+    }
+    let _ = this;
+    S_OK
+}
+
+/// `SuspendX` (vtable 15 / abs 23): console power-management hook; host has no
+/// equivalent — safe no-op.
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("SuspendX: no-op on host");
+    }
+    S_OK
+}
+
+/// `ResumeX` (vtable 16 / abs 24): pairs with [`suspend_x`].
+extern "system" fn resume_x(_: This) -> HRESULT {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("ResumeX: no-op on host");
+    }
+    S_OK
+}
+
+/// `KickoffX` (vtable 19 / abs 27): forces queue flush on console; submissions
+/// already run to completion here.
+extern "system" fn kickoff_x(_: This) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("KickoffX: no-op on host");
+    }
+}
+
+/// `WaitX` (vtable 29 / abs 37): beyond the 36-slot table on older queue
+/// layouts; wired on Scarlett-sized tables only. Sync params are console CP
+/// hints; we honor the fence wait only.
+extern "system" fn wait_x(
+    this: This,
+    fence: This,
+    value: u64,
+    _sync: *const u8,
+) -> HRESULT {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!("WaitX: SyncTopOfPipe params ignored; forwarding to Wait");
+    }
+    wait(this, fence, value)
+}
 /// Markers and events only matter to profilers.
 extern "system" fn marker(_: This) {}
 extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
@@ -925,6 +1033,7 @@ extern "system" fn present(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = this;
+    crate::frame::note_present_call();
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
@@ -951,6 +1060,7 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::frame::note_present_done();
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -986,6 +1096,17 @@ extern "system" fn present(
                     off,
                     exports,
                     "pixel programs translated so far whose console code tests depth before them: given the host's early test (VICTORY_EARLY_DEPTH=1), left with the late test (switch off), left with it as they write depth or stencil"
+                );
+            }
+            let [def, enable, disable] = crate::pipeline::host::DEPTH_BEFORE
+                .each_ref()
+                .map(|n| n.load(std::sync::atomic::Ordering::Relaxed));
+            if def + enable + disable > 0 {
+                tracing::info!(
+                    default = def,
+                    enable,
+                    disable,
+                    "graphics streams with D3D12XBOX_PIXEL_SHADER_OPTIONS DepthBeforeShader so far (default / force early / force late)"
                 );
             }
         }
@@ -1283,19 +1404,41 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// Scarlett queue tail beyond [`METHODS`] (`D3D12CommandQueue_Function_Table` +
+/// 8 child slots). Indices from `.tmp-gdk-headers/d3d12_xs.h` (abs slot = 8+N).
+const SCARLETT_QUEUE: [(usize, *const ()); 6] = [
+    (19, clock_calibration as *const ()), // 0x98 GetClockCalibration (8+11)
+    (23, suspend_x as *const ()),         // 0xb8 SuspendX (8+15)
+    (24, resume_x as *const ()),          // 0xc0 ResumeX (8+16)
+    (25, signal_x as *const ()),          // 0xc8 SignalX (8+17)
+    (27, kickoff_x as *const ()),         // 0xd8 KickoffX (8+19)
+    (37, wait_x as *const ()),            // 0x128 WaitX (8+29)
+    // `SetHDRToneMapperX` (8+25 → slot 33) conflicts with `execute_x` at 0x108
+    // (title layout); left unimplemented — see `docs/gdk-doc-roadmap.md`.
+];
+
+const fn queue_table(newer: bool) -> [*const (); 38] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 38>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    let mut j = 0;
+    while j < SCARLETT_QUEUE.len() {
+        let (slot, method) = SCARLETT_QUEUE[j];
+        let abs = if newer { slot } else { slot - 2 };
+        if abs < f.len() {
+            f[abs] = method;
+        }
+        j += 1;
+    }
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<38> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<38> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {

@@ -598,6 +598,12 @@ static WAITING: Mutex<std::collections::BTreeMap<u64, u64>> = Mutex::new(std::co
 /// again.
 pub(crate) fn levels_waiting(start: u64) {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::host::moment());
+    if crate::residency::pressured() {
+        tracing::debug!(
+            start = format_args!("{start:#x}"),
+            "held level without tiles; will retry after host memory pressure eases (SFS-style feedback not used)"
+        );
+    }
 }
 
 /// Placed textures (by the start of their memory) filled while the runtime
@@ -1284,6 +1290,16 @@ impl TextureQueue {
 /// unchanged, the frame of the upload.
 pub(crate) type Checked = (u64, u64, u64, u8, u64);
 
+/// Recheck notices dropped because the slot no longer held the write the
+/// pass was handed. A slot left with an old notice is looked at every frame;
+/// the fault line says how many of these there were.
+static RECHECK_DROPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Recheck notices dropped since the start, for the texture fault line.
+pub(crate) fn recheck_dropped() -> u64 {
+    RECHECK_DROPPED.load(Ordering::Relaxed)
+}
+
 /// What the pass over textures picked by index found of a slot it took, as
 /// told to the queue ([`HostHeap::texture_slots_told`]).
 #[derive(Clone, Copy, Debug)]
@@ -1410,6 +1426,15 @@ impl TextureQueue {
         if let Some(w) = self.same(index, write) {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
+        } else {
+            // The slot has a newer write (or none). The pass may still hold a
+            // stale `knew` with this notice: leave it there and it looks at
+            // the same bytes every frame. Clear the look, keep the newer
+            // write's own path.
+            RECHECK_DROPPED.fetch_add(1, Ordering::Relaxed);
+            if let Some(w) = self.slots.get_mut(&index) {
+                w.checked = (0, 0, 0, 0, 0);
+            }
         }
     }
 
@@ -2478,7 +2503,7 @@ impl HostHeap {
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            textures.changed(slot, frame, frame);
         }
         STALE[3].fetch_add(slots.len() as u64, Relaxed);
         slots.len()
@@ -2503,7 +2528,7 @@ impl HostHeap {
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            textures.changed(slot, frame, frame);
         }
         slots.len()
     }
@@ -2653,7 +2678,7 @@ impl HostHeap {
             }
             let starts: Vec<u64> = waiting
                 .iter()
-                .filter(|&(_, &since)| crate::host::long_ago(since, 1000, 2))
+                .filter(|&(_, &since)| crate::host::long_ago(since, 500, 2))
                 .map(|(&start, _)| start)
                 .take(Self::WAITING_A_PASS)
                 .collect();
@@ -2674,7 +2699,7 @@ impl HostHeap {
         slots.retain(|&slot| !self.tabled_lately(slot, frame));
         let mut textures = self.queue(super::queue_site::MADE_DUE);
         for &slot in &slots {
-            textures.changed(slot, frame, frame + 1);
+            textures.changed(slot, frame, frame);
         }
         crate::tiles::STATS[10].fetch_add(slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
         slots.len()
@@ -3336,7 +3361,15 @@ impl HostHeap {
                 // view's description, after format, dimension, mapping
                 // and a pad.)
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let held = crate::resource::placed_bytes_from(resource, crate::resource::first_mip(desc));
+                let slice = desc[..10]
+                    .try_into()
+                    .map(|w: [u32; 10]| crate::resource::first_array_slice(&w))
+                    .unwrap_or(0);
+                let held = crate::resource::placed_bytes_from_slice(
+                    resource,
+                    crate::resource::first_mip(desc),
+                    slice,
+                );
                 Some((resource, at, desc[4], held.map_or(u64::MAX, |held| at.saturating_add(held))))
             }
             _ => None,
@@ -6232,6 +6265,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_recheck_notice_of_another_write_is_counted() {
+        let mut q = TextureQueue::default();
+        q.written(1, 1, 0, false);
+        let write = q.due(u64::MAX, 100).iter().find(|d| d.0 == 1).unwrap().1;
+        let before = recheck_dropped();
+        q.recheck(1, write, 14, (0x1_0000, 4096), 7, 0, 10);
+        assert_eq!(recheck_dropped(), before, "the notice of the write still held is kept");
+        q.recheck(1, write.wrapping_add(1), 14, (0x1_0000, 4096), 7, 0, 10);
+        assert_eq!(recheck_dropped(), before + 1, "a notice for another write is counted");
+        assert_eq!(q.checked(1), None, "the stale look is cleared with the notice");
+    }
+
     /// Slots held back for lack of room on the card are not handed out
     /// until their frame, keep their place, are not counted as waiting
     /// for their memory, and all come back at once when the card has room;
@@ -6463,7 +6509,7 @@ mod tests {
     }
 
     /// Memory the runtime maps under a slot's texture makes the slot due
-    /// again from the next frame; a stale slot leaves the queue.
+    /// in the same pass that takes the remap notice; a stale slot leaves the queue.
     #[test]
     fn remapped_memory_makes_its_texture_slots_due() {
         let Some(heap) = HostHeap::new(false, 8) else {
@@ -6483,12 +6529,12 @@ mod tests {
         assert_eq!(queued, 1);
         heap.texture_slot_done(1, write, None);
         assert_eq!(slots(u64::MAX), []);
-        // Memory elsewhere: nothing. Under the texture: due from the next frame.
+        // Memory elsewhere: nothing. Under the texture: due in that pass's frame.
         remapped((at + 2 * len) as usize, 0x1000);
         remapped(at as usize, 0x1000);
+        assert_eq!(slots(49), [] as [u32; 0]);
         assert_eq!(heap.texture_slots_remapped(50), 1);
-        assert_eq!(slots(50), []);
-        assert_eq!(slots(51), [1]);
+        assert_eq!(slots(50), [1]);
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);

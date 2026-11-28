@@ -627,6 +627,35 @@ pub fn adapter_name() -> Option<String> {
     default_adapter().map(|a| a.0)
 }
 
+/// The card with the most dedicated memory, and that memory in MiB.
+/// `DXGI_ADAPTER_DESC1.DedicatedVideoMemory` is the card's own VRAM.
+/// `QueryVideoMemoryInfo.Budget` is what Windows will spend this moment, not the size.
+pub fn adapter_vram() -> Option<(String, u32)> {
+    // SAFETY: plain DXGI queries.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best: Option<(String, u32)> = None;
+        let mut i = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(i) {
+            i += 1;
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                continue;
+            }
+            let mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u32;
+            if mb == 0 {
+                continue;
+            }
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..len]);
+            if best.as_ref().is_none_or(|(_, had)| mb > *had) {
+                best = Some((name, mb));
+            }
+        }
+        best
+    }
+}
+
 /// Whether a card of this name runs DLSS Frame Generation: a GeForce RTX of
 /// the 40 or 50 series ("NVIDIA GeForce RTX 4070 SUPER", "... RTX 5090 Laptop GPU").
 pub fn dlss_framegen_card(name: &str) -> bool {

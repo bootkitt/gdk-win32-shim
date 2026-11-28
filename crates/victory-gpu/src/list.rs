@@ -134,6 +134,11 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// `DriverHintX` DONT_SYNC mode bits (`D3D12XBOX_CMDLIST_DRIVER_HINT`);
+    /// cleared on Reset per Scarlett docs. Host clear/copy already skip
+    /// Xbox-style per-op RAW UAV sync, so the mode is currently a no-op for
+    /// FPS; kept so a future clear/copy sync can honor it.
+    dont_sync: std::sync::atomic::AtomicU32,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -698,6 +703,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        dont_sync: std::sync::atomic::AtomicU32::new(0),
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -748,6 +754,13 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // DriverHintX DONT_SYNC returns to normal on Reset (Scarlett docs).
+    // SAFETY: same list pointer as above.
+    unsafe {
+        (*this.cast::<List>())
+            .dont_sync
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     #[cfg(windows)]
@@ -847,6 +860,64 @@ const UAV_BARRIER: Barrier = Barrier {
     second: 0,
     last: 0,
 };
+
+/// `D3D12XBOX_SYNC_FLAGS` that need a host UAV. On Scarlett, GCR writeback /
+/// invalidate (`GL2_*`, `VCACHE`, `GL1`, `MCACHE`) make prior shader stores
+/// visible to later reads; on PC that is a UAV barrier. Skipping those
+/// (title shapes `0xc380` / `0xc3c0` / `0xc280`) left faces and BC textures
+/// sampling torn/stale blocks. Only true CP bookkeeping can be skipped:
+/// `ICACHE_*`, `KCACHE_INVALIDATE`, `PFP_SYNC_ME`.
+fn sync_needs_host_barrier(flags: u32) -> bool {
+    const CS_PARTIAL: u32 = 0x0010_0000;
+    const VS_PARTIAL: u32 = 0x0020_0000;
+    const PS_PARTIAL: u32 = 0x0040_0000;
+    const STREAMOUT: u32 = 0x0080_0000;
+    const IDLE: u32 = 0x8000_0000;
+    const SYNC_CPDMA: u32 = 0x0002_0000;
+    const COHERENCY: u32 = 0x0100_0000 // BASE_COHERENCY
+        | 0x4000_0000 // COLOR_BLOCK_COHERENCY
+        | 0x2000_0000 // DEPTH_BLOCK_COHERENCY
+        | 0x0004_0000 // COLOR_BLOCK_DATA_FLUSH
+        | 0x0008_0000 // DEPTH_BLOCK_DATA_FLUSH
+        | 0x0800_0000 // COLOR_BLOCK_META_FLUSH
+        | 0x1000_0000 // DEPTH_BLOCK_META_FLUSH
+        | 0x0200_0000 // COLOR_BLOCK_INVALIDATE
+        | 0x0400_0000; // DEPTH_BLOCK_INVALIDATE
+    // Shader/texture caches: writeback or invalidate ⇒ host visibility.
+    const GCR: u32 = 0x0000_0100 // VCACHE / GL0
+        | 0x0000_0020 // MCACHE_INVALIDATE
+        | 0x0000_0010 // MCACHE_WRITEBACK
+        | 0x0000_0200 // GL1_INVALIDATE
+        | 0x0000_0008 // GL1_RANGE
+        | 0x0000_000C // GL1_MARGIN
+        | 0x0000_0400 // GL2_INVALIDATE_UNSHARED
+        | 0x0000_0800 // GL2_VOLATILE
+        | 0x0000_1000 // GL2_RANGE
+        | 0x0000_1800 // GL2_MARGIN
+        | 0x0000_4000 // GL2_INVALIDATE
+        | 0x0000_8000; // GL2_WRITEBACK
+    flags
+        & (CS_PARTIAL
+            | VS_PARTIAL
+            | PS_PARTIAL
+            | STREAMOUT
+            | IDLE
+            | SYNC_CPDMA
+            | COHERENCY
+            | GCR)
+        != 0
+}
+
+#[cfg(windows)]
+fn push_uav_barrier(this: This) {
+    if let Some(list) = host_list(this) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        // SAFETY: same layout as the host barrier; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    }
+}
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
@@ -1536,8 +1607,33 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     let _ = (this, dst, src, len);
 }
 
-/// `DriverHintX(feature, value)`: no hints for the host.
-extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
+/// `DriverHintX(feature, value)`: Scarlett cmdlist hints. Tracks
+/// `DONT_SYNC_ON_{CLEAR,COPY,CLEAR_OR_COPY}` (enum values 2–4 in
+/// `d3d12_xs.h`); non-zero `value` enters the mode, zero leaves it.
+/// Host clear/copy do not insert Xbox-driver RAW UAV syncs today, so this
+/// does not change recording cost yet — see `docs/gdk-doc-roadmap.md` P1.
+extern "system" fn driver_hint(this: This, feature: u64, value: u64) -> u64 {
+    // D3D12XBOX_CMDLIST_DRIVER_HINT (Scarlett): 0/1 alt PSO, then DONT_SYNC_*.
+    const DONT_SYNC_CLEAR: u32 = 1 << 0;
+    const DONT_SYNC_COPY: u32 = 1 << 1;
+    let bits = match feature as u32 {
+        2 => DONT_SYNC_CLEAR,                   // DONT_SYNC_ON_CLEAR
+        3 => DONT_SYNC_COPY,                    // DONT_SYNC_ON_COPY
+        4 => DONT_SYNC_CLEAR | DONT_SYNC_COPY,  // DONT_SYNC_ON_CLEAR_OR_COPY
+        _ => return 0,
+    };
+    if this.is_null() {
+        return 0;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    if value != 0 {
+        list.dont_sync
+            .fetch_or(bits, std::sync::atomic::Ordering::Relaxed);
+    } else {
+        list.dont_sync
+            .fetch_and(!bits, std::sync::atomic::Ordering::Relaxed);
+    }
     0
 }
 
@@ -1622,6 +1718,26 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
+/// `PrefetchMemoryX`: console L2 warmup; no host equivalent.
+extern "system" fn prefetch_memory(
+    _: This,
+    _address: u64,
+    _size: u64,
+    _flags: u32,
+) {
+}
+
+/// `PrefetchPipelineStateX`: promote host compile for the named PSO.
+extern "system" fn prefetch_pipeline_state(
+    _: This,
+    pipeline: This,
+    _shader_bytes: u64,
+    _pipeline_flags: u32,
+    _memory_flags: u32,
+) {
+    crate::pipeline::prefetch(pipeline);
+}
+
 /// Pipeline syncs: waits for earlier work and cache flushes, at the top or
 /// bottom of the pipe `(flags, control, address, size)`. The host orders
 /// nothing between dispatches by itself: what shaders wrote is waited for
@@ -1629,34 +1745,39 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// no other wait between its stages).
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
+///
+/// Scarlett `SyncTop/BottomOfPipeX` packs many cheap CP ops (icache, PFP↔ME)
+/// into the same call as real memory drains. Only the latter map to a host
+/// UAV barrier; see [`sync_needs_host_barrier`].
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced());
-        if let Some(list) = host_list(this) {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            #[cfg(feature = "diagnostics")]
-            {
-                // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let shape = (flags, control, address == 0);
-                if seen.len() < 64 && !seen.contains(&shape) {
-                    seen.push(shape);
-                    tracing::info!(
-                        flags = format_args!("{flags:#x}"),
-                        control = format_args!("{control:#x}"),
-                        address = format_args!("{address:#x}"),
-                        size = format_args!("{size:#x}"),
-                        "a pipeline sync"
-                    );
-                }
+        let need = sync_needs_host_barrier(flags);
+        #[cfg(feature = "diagnostics")]
+        {
+            // The shapes of the title's calls, each once.
+            static SEEN: std::sync::Mutex<Vec<(u32, u32, bool, bool)>> =
+                std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            let shape = (flags, control, address == 0, need);
+            if seen.len() < 64 && !seen.contains(&shape) {
+                seen.push(shape);
+                tracing::info!(
+                    flags = format_args!("{flags:#x}"),
+                    control = format_args!("{control:#x}"),
+                    address = format_args!("{address:#x}"),
+                    size = format_args!("{size:#x}"),
+                    host_barrier = need,
+                    "a pipeline sync"
+                );
+            }
+            if need {
                 crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             }
-            // SAFETY: the same layout; no resource named.
-            let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-            // SAFETY: an open list.
-            unsafe { list.list.ResourceBarrier(&[barrier]) };
+        }
+        if need {
+            with_state(this, |_, state| state.synced());
+            push_uav_barrier(this);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -1685,14 +1806,14 @@ impl Upload {
     }
 }
 
-/// Newer lists' 0x4a0 `(size, alignment) -> pointer`: memory the list
-/// owns until it is reset, which the CPU writes and the GPU reads at the
-/// same address; null on failure. The title's BVH builder puts
-/// its instance descriptions there (and wrote through our old
-/// `E_NOTIMPL` as a pointer).
-extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mut u8 {
-    let align = usize::try_from(alignment).unwrap_or(0).max(16);
-    let Some(len) = usize::try_from(size).ok().and_then(|s| s.checked_add(align)) else {
+/// Newer lists' 0x4a0: `ID3D12GraphicsCommandList8::AllocateFromCommandAllocatorX`
+/// `(UINT sizeBytes, UINT alignmentBytes) -> void*` per `d3d12_xs.h`. Memory the
+/// list owns until it is reset; the CPU writes and the GPU reads at the same
+/// address. Null on failure. The title's BVH builder puts its instance
+/// descriptions there (and wrote through our old `E_NOTIMPL` as a pointer).
+extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let align = (alignment as usize).max(16);
+    let Some(len) = (size as usize).checked_add(align) else {
         return std::ptr::null_mut();
     };
     if this.is_null() || !align.is_power_of_two() {
@@ -2028,11 +2149,13 @@ pub(crate) fn take_counts() -> (u64, u64) {
 
 /// A GPU wait for a memory value: the list's commands after it run when
 /// the 32 or 64 bits at `address` compare as asked with `reference`.
+/// `mask` is `Wait32BitValueX`'s MaskValue (all bits for 64-bit waits).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ValueWait {
     address: u64,
     comparison: u32,
     reference: u64,
+    mask: u64,
     wide: bool,
 }
 
@@ -2081,6 +2204,18 @@ impl ValueWait {
         // The low `bytes` bytes; the rest stays zero.
         let mut raw = [0u8; 8];
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+            // Default: unmapped counts as met (avoids VirtualQuery stalls on
+            // the title's 1.1 GB wait region). With the BVH builder on, small
+            // title buffers (compacted-size / counter slots ≤ 256 KiB) must
+            // not skip: treating a failed read as met lets the title race
+            // ahead of GPU size writes (`docs/fork-ray-tracing.md`).
+            #[cfg(windows)]
+            if crate::pipeline::builder_allowed()
+                && crate::shadow::in_buffer(self.address, bytes as u64)
+                    .is_some_and(|(_, len)| len <= 256 << 10)
+            {
+                return false;
+            }
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
@@ -2093,13 +2228,19 @@ impl ValueWait {
     }
 
     /// Whether the wait is met with `value` at its address (its low half
-    /// for a 32-bit wait).
+    /// for a 32-bit wait). Masked as on the console:
+    /// `((value & mask) <cmp> reference)`.
     pub(crate) fn holds_for(&self, value: u64) -> bool {
-        let (value, reference) = if self.wide {
-            (value, self.reference)
+        let (value, reference, mask) = if self.wide {
+            (value, self.reference, self.mask)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (
+                value & 0xFFFF_FFFF,
+                self.reference & 0xFFFF_FFFF,
+                self.mask & 0xFFFF_FFFF,
+            )
         };
+        let value = value & mask;
         match self.comparison {
             1 => false,
             2 => value < reference,
@@ -2157,11 +2298,19 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    mask: u64,
+    wide: bool,
+) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
+        mask,
         wide,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2170,6 +2319,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             address = format_args!("{address:#x}"),
             comparison,
             reference,
+            mask = format_args!("{mask:#x}"),
             wide,
             met = wait.met(),
             "a list waits for a memory value"
@@ -2179,7 +2329,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
     if let Some(host) = host_list(this) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
-                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} wide {wide} met {}",
+                "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x} wide {wide} met {}",
                 wait.met()
             )
         });
@@ -2195,19 +2345,127 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// `Wait32BitValueX`: `(address, comparison, reference, mask, flags)`.
+/// Flags select ME vs PFP on the console; the host holds the list either way.
+extern "system" fn wait_value(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u32,
+    mask: u32,
+    _flags: u32,
+) {
+    wait_for(
+        this,
+        address,
+        comparison,
+        u64::from(reference),
+        u64::from(mask),
+        false,
+    );
 }
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+/// `Wait64BitValueX`: `(address, comparison, reference, flags)`.
+extern "system" fn wait_value64(
+    this: This,
+    address: u64,
+    comparison: u32,
+    reference: u64,
+    _flags: u32,
+) {
+    wait_for(this, address, comparison, reference, !0, true);
+}
+
+/// `D3D12_BARRIER_GROUP` (16 bytes): type, count, barrier pointer.
+#[repr(C)]
+struct BarrierGroup {
+    kind: u32,
+    count: u32,
+    barriers: *const u8,
+}
+
+/// Enhanced-barrier write accesses that imply earlier GPU stores must finish
+/// before later work (`D3D12_BARRIER_ACCESS_*`).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+const EB_ACCESS_WRITE: u32 = 0x8 // RENDER_TARGET
+    | 0x10 // UNORDERED_ACCESS
+    | 0x20 // DEPTH_STENCIL_WRITE
+    | 0x100 // STREAM_OUTPUT
+    | 0x400 // COPY_DEST
+    | 0x1000 // RESOLVE_DEST
+    | 0x8000 // RAYTRACING_ACCELERATION_STRUCTURE_WRITE
+    | 0x4_0000 // VIDEO_DECODE_WRITE
+    | 0x10_0000 // VIDEO_PROCESS_WRITE
+    | 0x40_0000; // VIDEO_ENCODE_WRITE
+
+/// `SyncBefore` bits that drain shading / RT / DS / UAV work
+/// (`D3D12_BARRIER_SYNC_*`). Pure COPY / INDEX / SPLIT alone are not enough
+/// for a host UAV (Xbox would use cheaper CP ops; see enhanced-barriers.md).
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+const EB_SYNC_DRAIN: u32 = 0x1 // ALL
+    | 0x2 // DRAW
+    | 0x8 // VERTEX_SHADING
+    | 0x10 // PIXEL_SHADING
+    | 0x20 // DEPTH_STENCIL
+    | 0x40 // RENDER_TARGET
+    | 0x80 // COMPUTE_SHADING
+    | 0x100 // RAYTRACING
+    | 0x1000 // ALL_SHADING
+    | 0x2000 // NON_PIXEL_SHADING
+    | 0x8000 // CLEAR_UNORDERED_ACCESS_VIEW
+    | 0x80_0000; // BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+
+/// Whether one enhanced barrier's `(SyncBefore, AccessBefore)` needs a host
+/// UAV. Matches the Scarlett translation: write→read and shader drains map
+/// to partial flushes; read→read / layout-only do not. Kept for diagnostics
+/// / tests; [`barrier_groups`] currently UAVs every non-empty call.
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn eb_needs_host_uav(sync_before: u32, access_before: u32) -> bool {
+    const SPLIT: u32 = 0x8000_0000;
+    let sync = sync_before & !SPLIT;
+    if sync == 0 && access_before & EB_ACCESS_WRITE == 0 {
+        return false;
+    }
+    access_before & EB_ACCESS_WRITE != 0 || sync & EB_SYNC_DRAIN != 0
+}
+
+/// Walk `D3D12_BARRIER_GROUP`s: GLOBAL/BUFFER are 16/40 bytes with
+/// SyncBefore/AccessBefore at the start; TEXTURE the same first 16 bytes.
+#[cfg_attr(not(any(test, feature = "diagnostics")), allow(dead_code))]
+fn groups_need_host_uav(count: u32, groups: *const u8) -> bool {
+    if groups.is_null() || count == 0 {
+        return false;
+    }
+    // SAFETY: the title passes `count` groups of the console layout.
+    let groups = unsafe { std::slice::from_raw_parts(groups.cast::<BarrierGroup>(), count as usize) };
+    for g in groups {
+        if g.barriers.is_null() || g.count == 0 {
+            continue;
+        }
+        let stride = match g.kind {
+            0 => 16, // GLOBAL
+            1 => 64, // TEXTURE (layouts + resource + 6-plane range + flags + pad)
+            2 => 40, // BUFFER (title+0x95e0)
+            _ => continue,
+        };
+        for i in 0..g.count as usize {
+            // SAFETY: `count` barriers of `stride` bytes; first 16 are sync/access.
+            let at = unsafe { g.barriers.add(i * stride) };
+            let sync_before = unsafe { at.cast::<u32>().read_unaligned() };
+            let access_before = unsafe { at.cast::<u32>().add(2).read_unaligned() };
+            if eb_needs_host_uav(sync_before, access_before) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
-/// global barriers with layouts instead of states. Every host use of a
-/// title texture (clears, copies) moves its host copy to the state it needs
-/// first, so only their ordering matters: one barrier on every shader
-/// write (the title's buffer barriers order compute passes).
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+/// global barriers with Sync/Access/Layout. Host texture uses already move
+/// copies to the needed state. Filtering to "drain-only" groups (same idea
+/// as SyncTop/Bottom) left face/mesh draws sampling torn UAV→SRV buffers;
+/// any non-empty call is a host UAV again until those shapes are proven.
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2215,25 +2473,36 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         if crate::copystat::barrier_test() & 1 != 0 {
             return;
         }
+        let filtered = groups_need_host_uav(count, groups);
+        let would_skip_drain_only = !filtered;
+        static SEEN: std::sync::Mutex<Vec<(u32, bool)>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let shape = (count, filtered);
+        if seen.len() < 32 && !seen.contains(&shape) {
+            seen.push(shape);
+            tracing::info!(
+                count,
+                filtered,
+                would_skip_drain_only,
+                host_barrier = true,
+                "enhanced barrier groups (drain-only filter stays off: re-filter caused torn SRV faces)"
+            );
+        }
     }
     #[cfg(windows)]
-    if count > 0
-        && let Some(list) = host_list(this)
-    {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    if count > 0 {
         with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        push_uav_barrier(this);
     }
-    #[cfg(not(windows))]
-    let _ = (this, count);
+    let _ = groups;
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
+/// `flush` is `D3D12XBOX_FLUSH` texture-cache bits only on the console
+/// (docs); the host has no GCR, and the deferred write already runs after
+/// the list's draws, so flush is ignored.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
@@ -2249,6 +2518,48 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
+    }
+}
+
+/// `Write32BitValueBottomOfPipe2X`: `(dest, value, sync_flags, control, write_flags)`.
+/// Series form; sync flags here are cache-only per the docs, so ignored like
+/// [`write32`]'s flush.
+extern "system" fn write32_2(
+    this: This,
+    address: u64,
+    value: u32,
+    _sync: u32,
+    _control: u32,
+    _flags: u32,
+) {
+    write32(this, address, value, 0, 0);
+}
+
+/// `Write64BitValueBottomOfPipe2X`: `(dest, value, sync_flags, control, write_flags)`.
+extern "system" fn write64_2(
+    this: This,
+    address: u64,
+    value: u64,
+    _sync: u32,
+    _control: u32,
+    flags: u32,
+) {
+    write64(this, address, value, 0, flags);
+}
+
+/// `ResourceBarrierX`: `(count, barriers, flags, actions)` — same host work as
+/// [`barrier`]; console summary actions are left empty (host has no GCR).
+extern "system" fn barrier_x(
+    this: This,
+    count: u32,
+    barriers: *const Barrier,
+    _flags: u32,
+    actions: *mut u8,
+) {
+    let _ = barrier(this, count, barriers);
+    if !actions.is_null() {
+        // SAFETY: title-sized summary; zero = no console-side actions reported.
+        unsafe { actions.write_bytes(0, 32) };
     }
 }
 
@@ -2380,8 +2691,36 @@ const METHODS: [(usize, *const ()); 52] = [
     (124, ignored_state as *const ()),            // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
+/// XDXR `BuildRaytracingAccelerationStructureBatched2X`: this title builds
+/// with `XboxBvhBuilder.dll` compute, not the DXR path (`rt-bvhbuilders.md`).
+/// Stub so a call does not hit `object::missing` / crash; log once.
+extern "system" fn build_as_batched2(_: This, count: u32, _descs: *const u8) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            count,
+            "BuildRaytracingAccelerationStructureBatched2X: unused by this title (XboxBvhBuilder compute); no-op"
+        );
+    }
+}
+
+/// XDXR `DispatchRaysX`: same as [`build_as_batched2`] — title traverses in CS.
+extern "system" fn dispatch_rays_x(_: This, _desc: *const u8) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "DispatchRaysX: unused by this title (software BVH traverse); no-op"
+        );
+    }
+}
+
 /// The rest of [`METHODS`], kept apart only to stay readable.
-const MORE_METHODS: [(usize, *const ()); 9] = [
+/// List6 order after SyncBottom matches `d3d12_xs.h`
+/// `D3D12GraphicsCommandList6_Function_Table`. Slots 131–132 are XDXR
+/// Batched2X / DispatchRaysX (stubs; title uses XboxBvhBuilder compute).
+/// PrefetchMemory/Pipeline (133–134), Write*BottomOfPipe2X (135–136),
+/// ResetX (137), ResourceBarrierX (138).
+const MORE_METHODS: [(usize, *const ()); 16] = [
     (28, query_mark as *const ()),             // 0xe0 BeginQuery
     (29, query_mark as *const ()),             // 0xe8 EndQuery
     (30, resolve_queries as *const ()),        // 0xf0
@@ -2391,7 +2730,14 @@ const MORE_METHODS: [(usize, *const ()); 9] = [
     // Pipeline syncs at the top and bottom of the pipe, 0x408 and 0x410.
     (129, sync as *const ()),
     (130, sync as *const ()),
-    (137, reset_x as *const ()), // 0x448
+    (131, build_as_batched2 as *const ()),           // 0x418 Batched2X
+    (132, dispatch_rays_x as *const ()),             // 0x420 DispatchRaysX
+    (133, prefetch_memory as *const ()),             // 0x428 PrefetchMemoryX
+    (134, prefetch_pipeline_state as *const ()),     // 0x430 PrefetchPipelineStateX
+    (135, write32_2 as *const ()),                   // 0x438 Write32BitValueBottomOfPipe2X
+    (136, write64_2 as *const ()),                   // 0x440 Write64BitValueBottomOfPipe2X
+    (137, reset_x as *const ()),                     // 0x448 ResetX
+    (138, barrier_x as *const ()),                   // 0x450 ResourceBarrierX
 ];
 
 /// Newer titles' lists have two more methods in the console part of the
@@ -2453,6 +2799,78 @@ mod tests {
     use crate::object::slot;
 
     #[test]
+    fn enhanced_barrier_skips_read_only_groups() {
+        assert!(!eb_needs_host_uav(0, 0));
+        assert!(!eb_needs_host_uav(0x200, 0x800)); // COPY sync + COPY_SOURCE
+        assert!(!eb_needs_host_uav(0, 0x80)); // SRV access, no sync
+        assert!(eb_needs_host_uav(0x80, 0x10)); // COMPUTE + UAV
+        assert!(eb_needs_host_uav(0x2000, 0x80)); // NON_PIXEL drain after SRV use
+        assert!(eb_needs_host_uav(0, 0x10)); // UAV write even with SyncBefore 0
+        assert!(eb_needs_host_uav(0x1, 0)); // ALL
+        // SPLIT alone with no write: far-side bookkeeping on Xbox.
+        assert!(!eb_needs_host_uav(0x8000_0000, 0));
+        assert!(eb_needs_host_uav(0x8000_0080, 0x10)); // SPLIT|COMPUTE + UAV
+
+        // One GLOBAL group: COPY_SOURCE only → no host UAV.
+        let copy_only = [0x200u32, 0, 0x800, 0]; // SyncBefore COPY, AccessBefore COPY_SOURCE
+        let group = BarrierGroup {
+            kind: 0,
+            count: 1,
+            barriers: copy_only.as_ptr().cast(),
+        };
+        assert!(!groups_need_host_uav(1, std::ptr::from_ref(&group).cast()));
+        // UAV write → host UAV.
+        let uav = [0x80u32, 0, 0x10, 0]; // COMPUTE + UAV
+        let group = BarrierGroup {
+            kind: 0,
+            count: 1,
+            barriers: uav.as_ptr().cast(),
+        };
+        assert!(groups_need_host_uav(1, std::ptr::from_ref(&group).cast()));
+    }
+
+    #[test]
+    fn sync_skips_host_barrier_for_cp_only_flags() {
+        // ICACHE / KCACHE / PFP: CP bookkeeping only. GCR WB/INV must barrier.
+        assert!(!sync_needs_host_barrier(0));
+        assert!(!sync_needs_host_barrier(0x0000_0001)); // ICACHE_INVALIDATE
+        assert!(!sync_needs_host_barrier(0x0000_0040)); // PFP_SYNC_ME
+        assert!(!sync_needs_host_barrier(0x0000_0080)); // KCACHE_INVALIDATE
+        assert!(!sync_needs_host_barrier(0x0000_00C1)); // icache|pfp|kcache
+        assert!(sync_needs_host_barrier(0x0000_0100)); // VCACHE → host visibility
+        assert!(sync_needs_host_barrier(0x0000_C380)); // title GL2+GL1+VCACHE
+        assert!(sync_needs_host_barrier(0x0000_C3C0)); // same + PFP
+        assert!(sync_needs_host_barrier(0x0000_C280)); // GL2+GL1
+        assert!(sync_needs_host_barrier(0x0010_0000)); // CS_PARTIAL_FLUSH
+        assert!(sync_needs_host_barrier(0x0070_0000)); // CS|VS|PS
+        assert!(sync_needs_host_barrier(0x8000_0000)); // IDLE
+        assert!(sync_needs_host_barrier(0x0010_0041)); // CS + CP bits
+        assert!(sync_needs_host_barrier(0x0100_0000)); // BASE_COHERENCY
+    }
+
+    #[test]
+    fn wait_applies_mask_before_compare() {
+        let wait = ValueWait {
+            address: 0,
+            comparison: 3, // equal
+            reference: 0x10,
+            mask: 0xFF,
+            wide: false,
+        };
+        assert!(wait.holds_for(0x1_0010)); // low byte 0x10 after mask
+        assert!(!wait.holds_for(0x11));
+        let wide = ValueWait {
+            address: 0,
+            comparison: 7, // >=
+            reference: 5,
+            mask: !0,
+            wide: true,
+        };
+        assert!(wide.holds_for(5));
+        assert!(!wide.holds_for(4));
+    }
+
+    #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
         let mut allocator = null;
@@ -2480,12 +2898,13 @@ mod tests {
             slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list),
             S_OK
         );
-        // List-owned upload memory: aligned, writable, gone at reset.
-        let p = allocate_upload(list, 40, 0x100);
+        // List-owned upload memory (`AllocateFromCommandAllocatorX` UINTs):
+        // aligned, writable, gone at reset.
+        let p = allocate_upload(list, 40u32, 0x100u32);
         assert!(!p.is_null() && (p as usize).is_multiple_of(0x100));
         // SAFETY: 40 bytes were handed out.
         unsafe { p.write_bytes(0xab, 40) };
-        assert!(allocate_upload(list, 8, 0x30).is_null(), "not a power of two");
+        assert!(allocate_upload(list, 8u32, 0x30u32).is_null(), "not a power of two");
         assert_eq!(reset(list, allocator, null), S_OK);
         // SAFETY: the list is ours.
         assert!(unsafe { &(*list.cast::<List>()).uploads }.lock().unwrap().is_empty());

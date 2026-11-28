@@ -687,7 +687,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let mut ranges = joined(std::mem::take(&mut *dirty));
+                if crate::watch::light() && send_changed() {
+                    let before = ranges.len() as u64;
+                    ranges.retain(|&(a, b)| shadow.card_send_needed(a, b));
+                    CARD_SEND_CLEAN.fetch_add(before - ranges.len() as u64, Ordering::Relaxed);
+                }
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -2138,8 +2143,8 @@ fn is_write_combined(start: u64, len: u64) -> bool {
 
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
-/// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
-/// default: an experiment).
+/// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off unless
+/// set: foxhound sets it; ocean height maps and other CPU reads need copy-back).
 ///
 /// The write-back of shader writes (`Shadow::gpu_writes`: hashes after
 /// sends, compare passes after the lists, fetches of the pieces that differ
@@ -2274,6 +2279,10 @@ fn send_changed() -> bool {
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Ranges dropped before send/rehash: the CPU side already matched title
+/// ([`Shadow::card_send_needed`], with [`send_changed`] and [`crate::watch::light`]).
+pub(crate) static CARD_SEND_CLEAN: AtomicU64 = AtomicU64::new(0);
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]
@@ -3206,6 +3215,19 @@ impl Shadow {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let from = address.clamp(start, end);
         (from - start, (address + len).clamp(from, end) - start)
+    }
+
+    /// Zeros `[address, address + len)` in the copy's CPU mapping (size-slot
+    /// poison before a builder size-ask dispatch runs).
+    pub(crate) fn clear_bytes(&self, address: u64, len: usize) {
+        let (lo, n) = self.inside(address as usize, len);
+        if n == 0 {
+            return;
+        }
+        // SAFETY: the copy's mapping; only our side writes here before submit.
+        unsafe {
+            std::ptr::write_bytes(self.data.add(lo), 0, n);
+        }
     }
 
     /// Shaders of `list` may write `[address, address + len)` of the copy
@@ -4342,6 +4364,46 @@ impl Shadow {
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);
+    }
+
+    /// Whether `[from, to)` of this copy's CPU side still needs bytes sent to
+    /// the card before the submission's hash/compare passes
+    /// ([`card_dirty`]). With [`send_changed`] and [`crate::watch::light`],
+    /// pages whose dwords already match title are skipped (no copy, no
+    /// rehash of those pieces).
+    pub(crate) fn card_send_needed(&self, from: usize, to: usize) -> bool {
+        let Some(card) = &self.card else {
+            return true;
+        };
+        if !crate::watch::light() || !send_changed() {
+            return true;
+        }
+        if card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return true;
+        }
+        let start = self.start as usize;
+        let (from, to) = (from.max(start), to.min(start + self.len as usize));
+        if from >= to {
+            return false;
+        }
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TITLE.with_borrow_mut(|title| {
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                title.resize(n, 0);
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                // SAFETY: inside the mapping; the submission lock is held.
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(at - start), n) };
+                if !dword_runs(at, held, title, 0).is_empty() {
+                    return true;
+                }
+                at += n;
+            }
+            false
+        })
     }
 
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the

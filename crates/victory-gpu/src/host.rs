@@ -734,12 +734,18 @@ fn card_clock_watch(clock: &'static CardClock) {
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::info!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {busy:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms"
     );
+    // The panel says WAITS FOR GPU; a short run at `VICTORY_LOG=warn` used to
+    // lose it. Say it at warn level when it is actually a stall, so a fault
+    // log carries the number the player saw on the picture.
+    if stood > 5.0 {
+        tracing::warn!(idle_ms = idle, busy_pct = busy, stood_ms = stood, "the submitting thread stood waiting for the card");
+    }
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -2261,8 +2267,8 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 
 /// Whether the pieces hashed again after ranges were sent up to a copy in
 /// the card's memory are hashed in runs of pieces that touch, each piece
-/// once (`VICTORY_CARD_REHASH_RUNS=1`; off by default), and not in a pass
-/// per range sent up.
+/// once (on by default; `VICTORY_CARD_REHASH_RUNS=0` for a pass per range),
+/// and not in a pass per range sent up.
 ///
 /// These passes are ours, they run on the card before every submission's
 /// lists: a pass takes the time of one piece however few its pieces are.
@@ -2271,7 +2277,7 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
 /// a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -2280,8 +2286,8 @@ fn rehash_runs() -> bool {
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
-/// into title memory on several threads (`VICTORY_WIDE_MERGE=1`; off by
-/// default). The pieces the card's compare found differing come down in
+/// into title memory on several threads (on by default;
+/// `VICTORY_WIDE_MERGE=0` for one thread). The pieces the card's compare found differing come down in
 /// one fetch and were then merged one after the other on the thread that
 /// settles: about 630 pieces and 40 MB a frame (run 104), each compared
 /// with the copy's CPU side byte by byte and put into title memory through
@@ -2290,7 +2296,7 @@ static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 /// landings do not come here: `crate::land` has threads of its own.)
 fn wide_merge() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_none_or(|v| v != "0"))
 }
 
 /// One declared range of a copy in the card's memory, in a submission.
@@ -2416,6 +2422,11 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// After the card ran a builder size-ask: pull these host-copy bytes into
+    /// title memory again (the compacted-size slot), even if a wider
+    /// copy-back already ran, so the title's CPU sees the value as soon as
+    /// this list finishes.
+    size_pulls: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3209,8 +3220,8 @@ fn stale_of(
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
-/// host as one (`VICTORY_JOIN_PARTS=<n>`; off by default, 1; `VICTORY_JOIN_LISTS`,
-/// 48).
+/// host as one (`VICTORY_JOIN_PARTS=<n>`; 8 if unset when [`ahead_of_writes`]
+/// is on, else 1; `VICTORY_JOIN_LISTS`, 48).
 ///
 /// The idea is fxceless/victory-fork's, commit 39731795 (GPL-3.0-or-later, as
 /// this): the title's lists wait for memory values, which cuts a frame into
@@ -3230,7 +3241,7 @@ pub(crate) fn joins() -> (usize, usize) {
 fn joins_asked() -> (usize, usize) {
     static MOST: OnceLock<(usize, usize)> = OnceLock::new();
     let of = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok());
-    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(1).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
+    let (parts, lists) = *MOST.get_or_init(|| (of("VICTORY_JOIN_PARTS").unwrap_or(8).max(1), of("VICTORY_JOIN_LISTS").unwrap_or(48).max(1)));
     #[cfg(feature = "diagnostics")]
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
@@ -3411,6 +3422,37 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// `take` found no free dynamic descriptor slots. With
+/// `VICTORY_DYNAMIC_WAIT=1` and the relay, wait for a landing to give slots
+/// back, without the submission lock. Otherwise settle every flight, as before.
+pub(crate) fn wait_for_slots(mut take: impl FnMut() -> Option<u32>) -> Option<u32> {
+    if dynamic_wait() && relay() {
+        let _waiting = crate::timeline::span("waiting for landings: dynamic descriptor slots");
+        loop {
+            let nothing = {
+                let line = line();
+                line.line.is_empty() && !line.settling
+            };
+            if let Some(found) = take() {
+                return Some(found);
+            }
+            if nothing {
+                break;
+            }
+            let line = line();
+            drop(LINE_LANDED.wait_timeout(line, std::time::Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner()));
+        }
+    }
+    settle_for_fence();
+    take()
+}
+
+/// 0: off; 1: on. Unset is off.
+fn dynamic_wait() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("VICTORY_DYNAMIC_WAIT").as_deref() == Ok("1"))
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -3855,6 +3897,7 @@ mod card_steps;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 mod font;
+mod fullscreen;
 mod menu;
 mod panel;
 mod place;
@@ -3925,8 +3968,8 @@ mod late_tests {
 }
 
 /// Whether a title buffer copy that continues the one recorded before it
-/// in its list becomes one step with it (`VICTORY_JOIN_COPIES=1`; off by
-/// default).
+/// in its list becomes one step with it (on by default, as in the foxhound
+/// launch scripts; `VICTORY_JOIN_COPIES=0` for one step per copy).
 ///
 /// Each copy is done at submission through the kernel, which reports a
 /// page that is not there instead of faulting (`copy_mapped`), tells the
@@ -3944,7 +3987,7 @@ mod late_tests {
 /// only the copy that held it did.
 fn join_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
@@ -4052,6 +4095,14 @@ fn read_backs(list: &HostList) {
             }
         }
     }
+    for (shadow, address, len) in &list.deferred().size_pulls {
+        if shadow.in_place() {
+            continue;
+        }
+        let mut notes = crate::land::Notes::default();
+        shadow.land_back(*address, *len, &mut notes);
+        notes.flush();
+    }
 }
 
 /// After the card ran what declared `back`: what shaders wrote there goes
@@ -4082,6 +4133,11 @@ fn hand_back(back: &[Declared]) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
         for ((shadow, from, to), found) in work.iter().zip(found) {
+            if found.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::compared(*from, to - from, 0);
+                continue;
+            }
             let written = shadow.copy_back_with(*from, to - from, Some(found));
             COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -5794,7 +5850,10 @@ impl Host {
             batch.copy_spans(runs);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            let light = crate::watch::light();
+            ranges.extend(spans.iter().filter(|s| {
+                s.0.asked_ahead() && !(light && s.0.nothing_new(s.1, s.2 - s.1))
+            }).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
@@ -7269,6 +7328,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if crate::watch::light() && shadow.nothing_new(address, len) {
+            return;
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
@@ -7302,6 +7364,17 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// After this list's GPU work: merge `len` bytes at `address` in `shadow`
+    /// into title memory (builder compacted-size slot).
+    pub(crate) fn defer_size_pull(
+        &self,
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+        address: usize,
+        len: usize,
+    ) {
+        self.deferred().size_pulls.push((shadow, address, len));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -7937,8 +8010,8 @@ static AFTER_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// Whether a submission sent ahead begins the round of the heaps' records
 /// (`crate::descriptor::begin_sync_heaps`) as soon as it holds the
 /// submission lock, before the steps done on the card are planned and
-/// flights are looked at (`VICTORY_HEAP_SYNC_FIRST=1`; off by default: after
-/// them, as before).
+/// flights are looked at (on by default with [`late`]; `VICTORY_HEAP_SYNC_FIRST=0`
+/// after them, as before submissions that are waited for).
 ///
 /// The submitting thread waited for those rounds at the end of its
 /// preparing, 2.7-5.8 ms a frame in the release run 233354 ("ms waited for"
@@ -7951,7 +8024,7 @@ static AFTER_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// the wait, as the round began there saw what they landed.
 fn heap_sync_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_FIRST"))
+    *ON.get_or_init(|| late() && std::env::var_os("VICTORY_HEAP_SYNC_FIRST").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame line, with [`heap_sync_first`]: submissions whose
@@ -8025,7 +8098,7 @@ fn submit_split_line(frames: f64) {
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
-            "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST=1): {first:.1}, and \
+            "the heaps' records begun as a submission took the lock, per frame (VICTORY_HEAP_SYNC_FIRST with late: default on): {first:.1}, and \
              {again:.1} begun again after a wait for flights"
         );
     }
@@ -8465,6 +8538,10 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if crate::watch::light() && shadow.nothing_new(address, len) {
+            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
@@ -8773,6 +8850,10 @@ impl Batch {
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
             for (shadow, from, to) in self.refreshes.drain(..) {
+                if light && shadow.nothing_new(from, to - from) {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 Self::update(&shadow, from, to);
             }
         }
@@ -9336,6 +9417,12 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
+        let left_out_why = if crate::pipeline::builder_allowed() {
+            "builder resting, incomplete, or other intentional leave-outs"
+        } else {
+            // ~1k CS_RaytracingResolve/frame with VICTORY_BVH_BUILDER unset is expected.
+            "ray-tracing resolve without BVH builder (expected ~1k/frame), meshlet collect, etc."
+        };
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -9394,12 +9481,14 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
+            let clean = crate::shadow::CARD_SEND_CLEAN.swap(0, Ordering::Relaxed) as f64 / frames;
+            if passes + compares + wc_left + clean > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
-                     ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
-                    if rehash_runs() { "on" } else { "off" }
+                     ranges were sent up (VICTORY_CARD_REHASH_RUNS joins them: now {}; {:.0} clean ranges skipped), {compares:.0} compare passes; \
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK, foxhound-only by default)",
+                    if rehash_runs() { "on" } else { "off" },
+                    clean
                 );
             }
         }
@@ -9438,7 +9527,7 @@ impl Meter {
             if copies > 0.0 {
                 tracing::info!(
                     "title buffer copies recorded per frame: {copies:.0}, of them {joined:.0} continue the one before \
-                     (VICTORY_JOIN_COPIES=1 makes those one copy with it: now {})",
+                     (VICTORY_JOIN_COPIES makes those one copy with it: now {}; off with =0)",
                     if join_copies() { "on" } else { "off" }
                 );
             }
@@ -9642,7 +9731,7 @@ impl Meter {
                 let [copies, bytes, grown, whole] = [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
                 let [flipped, missed] = [0, 1].map(|i| crate::descriptor::host::FLIPPED[i].load(Ordering::Relaxed));
                 tracing::info!(
-                    "textures from the first level viewed (VICTORY_HELD_LEVELS=0: whole), since the start: {copies} host copies of the \
+                    "textures from the first level viewed (VICTORY_HELD_LEVELS=1; default whole), since the start: {copies} host copies of the \
                      levels viewed alone ({} MB on the card, {} MB of title memory whole), {grown} replaced by one with more levels, \
                      {flipped} slots made from their new view after its upload had run ({missed} written again first); {} uploads left \
                      out as the host copy held those bytes (VICTORY_TEXTURE_SAME=0: made); {} MB of texture blocks free; \
@@ -9703,7 +9792,7 @@ impl Meter {
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
-                 ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
+                 {left_out_why}); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; \
                  raw view clamp (past end, shortened, sub-dword, unaligned) since start: SRV {raw_srv:?}, UAV {raw_uav:?}",
@@ -10103,6 +10192,7 @@ impl Host {
             showing.next("the frame meter");
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
+            fullscreen::frame(p.hwnd);
             p.meter.frame(p.hwnd);
             showing.end();
             #[cfg(feature = "diagnostics")]

@@ -25,6 +25,9 @@ pub(crate) struct GraphicsState {
     pub(super) rasterizer: D3D12_RASTERIZER_DESC,
     pub(super) depth: D3D12_DEPTH_STENCIL_DESC,
     pub(super) depth_bounds: bool,
+    /// `D3D12XBOX_PIXEL_SHADER_OPTIONS_DESC.DepthBeforeShader`: 0 default
+    /// (shader's `DB_SHADER_CONTROL`), 1 force early, 2 force late.
+    pub(super) depth_before: u32,
     /// Input elements, their names pointing into `names`.
     pub(super) inputs: Vec<D3D12_INPUT_ELEMENT_DESC>,
     pub(super) names: Vec<CString>,
@@ -33,6 +36,36 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(super) depth_format: DXGI_FORMAT,
     pub(super) samples: DXGI_SAMPLE_DESC,
+}
+
+impl Clone for GraphicsState {
+    fn clone(&self) -> Self {
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        Self {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            depth_before: self.depth_before,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
 }
 
 impl Default for GraphicsState {
@@ -77,6 +110,7 @@ impl Default for GraphicsState {
                 ..Default::default()
             },
             depth_bounds: false,
+            depth_before: 0,
             inputs: Vec::new(),
             names: Vec::new(),
             strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
@@ -90,6 +124,11 @@ impl Default for GraphicsState {
         }
     }
 }
+
+/// Since the start: PIXEL_SHADER_OPTIONS streams with DepthBeforeShader
+/// default / enable / disable ([`GraphicsState::depth_before`]).
+pub(crate) static DEPTH_BEFORE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Integer render target formats: D3D12 cannot blend into them.
 fn integer_format(f: DXGI_FORMAT) -> bool {
@@ -160,6 +199,27 @@ impl GraphicsState {
                 || !self.depth.DepthEnable.as_bool() && !self.depth.StencilEnable.as_bool())
             && self.targets.NumRenderTargets > 0
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+    }
+
+    /// Applies one `D3D12XBOX_DERIVED_GRAPHICS_STATE_DESC` patch (`Type` then
+    /// union payload at +4). Xbox-only types are ignored.
+    ///
+    /// # Safety
+    /// `data` points at the union of a derived-graphics desc of `kind`.
+    pub(crate) unsafe fn apply_derived(&mut self, kind: u32, data: *const u8) {
+        // SAFETY: caller passes a live derived-desc union for `kind`.
+        unsafe {
+            match kind {
+                0 => {
+                    self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
+                    self.depth_bounds = false;
+                }
+                1 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                2 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
+                3 => self.sample_mask = data.cast::<u32>().read_unaligned(),
+                _ => {}
+            }
+        }
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
@@ -239,6 +299,14 @@ impl GraphicsState {
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
+                // D3D12XBOX_PIXEL_SHADER_OPTIONS_DESC (stream type 25): eight
+                // UINT enums; DepthBeforeShader is the sixth (docs).
+                25 => {
+                    let depth_before = data.add(20).cast::<u32>().read_unaligned();
+                    self.depth_before = depth_before.min(2);
+                    DEPTH_BEFORE[self.depth_before as usize]
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 _ => {}
             }
         }
@@ -263,8 +331,13 @@ impl GraphicsState {
         } else {
             ""
         };
+        let before = match self.depth_before {
+            1 => " depth-before",
+            2 => " depth-after",
+            _ => "",
+        };
         format!(
-            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            "{:?} {} {:?} {:?}{bounds}{before} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
             self.rasterizer,
@@ -423,13 +496,18 @@ impl HostPipeline {
             [cs] if cs.stage == "compute" => Some(cs),
             _ => None,
         };
+        // Amplification stays in the title PSO (Scarlett AS+MS) but the host
+        // mesh path does not consume it; geometry/hull/domain are refused.
         if compute.is_none()
-            && shaders
-                .iter()
-                .any(|s| !matches!(s.stage, "vertex" | "pixel" | "mesh"))
+            && shaders.iter().any(|s| {
+                !matches!(
+                    s.stage,
+                    "vertex" | "pixel" | "mesh" | "amplification"
+                )
+            })
         {
             return refuse(
-                "only vertex, mesh, pixel and compute stages are translated",
+                "only vertex, mesh, amplification, pixel and compute stages are translated",
                 shaders,
             );
         }

@@ -62,6 +62,8 @@ fn suggested(desc: &ResourceDesc) -> Swizzle {
         Swizzle::SW_64KB_Z_X
     } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
         Swizzle::SW_64KB_R_X
+    } else if desc.alignment >= 64 << 10 {
+        Swizzle::SW_64KB_D
     } else {
         Swizzle::SW_4KB_S
     }

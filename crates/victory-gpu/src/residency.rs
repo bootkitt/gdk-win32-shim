@@ -1,4 +1,11 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
+//!
+//! GDK `xg-memory-overview.md` maps ESRAM/system memory in 64 KiB pages — the
+//! same grain as [`crate::tiles`] and the title page directory in
+//! [`crate::memory`]. The shim does not implement XG layout engines or
+//! relinquish; under OS pressure [`prefetch_limit`] keeps speculative texture
+//! staging near 96 MiB while tile-backed host copies still retry via
+//! [`crate::descriptor::host::levels_waiting`].
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -152,7 +159,9 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     if critical {
         bytes.min(16 << 20)
     } else if pressure || (limited && staging >= GIB) {
-        bytes.min(64 << 20)
+        // Pressured but not critical: keep draining texture backlogs without
+        // the 16 MiB emergency cap (critical_commit).
+        bytes.min(96 << 20)
     } else {
         bytes
     }
@@ -189,12 +198,12 @@ mod tests {
 
     #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
-        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 96 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, false, 2 * GIB), 512 << 20);
         assert_eq!(prefetch_limit(0, true, true, false, 0), 0);
         assert_eq!(prefetch_limit(8 << 20, true, true, false, 0), 8 << 20);
-        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
+        assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 96 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
     }

@@ -3,6 +3,9 @@
 //! Heaps and resources are host memory and a resource's GPU address is its
 //! CPU address, as on the console; textures also get a host copy, and
 //! buffers a host copy when a draw reads them (`shadow`).
+//! GDK `directx/native-resource-management.md`: title-side XG layouts feed
+//! `CreatePlacedResourceX` / component-placed views; DMA DCC and
+//! `CreatePlacedResourceX1` forwards to [`create_at_address`] (DMA DCC still open).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
@@ -1062,7 +1065,9 @@ pub(crate) fn page_mapper() -> Option<PageMapper> {
     PAGE_MAPPER.get().copied()
 }
 
-/// Allocation attributes for resource memory: allocator id, page size
+/// Allocation attributes for resource memory (`XALLOC_ATTRIBUTES`): D3D
+/// `dwObjectType` in the low 14 bits (see GDK
+/// `d3d12x-xmemalloc-objecttypes.md`), allocator id 128, page size
 /// (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment as log2
 /// (bits 24-28) and memory type (bits 29-32: write-combined for GPU-only
 /// heaps, cacheable for the CPU-visible ones).
@@ -1071,10 +1076,20 @@ pub(crate) fn page_mapper() -> Option<PageMapper> {
 fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     const GRAPHICS_ALLOCATOR: u64 = 128 << 16;
     const DEFAULT_HEAP: u32 = 1;
+    const UPLOAD_HEAP: u32 = 2;
+    const READBACK_HEAP: u32 = 3;
+    // GPU `dwObjectType` values from `d3d12x-xmemalloc-objecttypes.md`.
+    const OBJECT_RESOURCE: u64 = 4;
+    const OBJECT_STAGING: u64 = 6;
+    let object = if heap_kind == UPLOAD_HEAP || heap_kind == READBACK_HEAP {
+        OBJECT_STAGING
+    } else {
+        OBJECT_RESOURCE
+    };
     let pages: u64 = if info.size >= 2 << 20 { 2 } else { 1 };
     let memory: u64 = if heap_kind == DEFAULT_HEAP { 1 } else { 3 };
     let alignment = u64::from(info.alignment.max(1).trailing_zeros());
-    GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
+    object | GRAPHICS_ALLOCATOR | pages << 14 | alignment << 24 | memory << 29
 }
 
 impl Memory {
@@ -1310,13 +1325,14 @@ struct Hosted {
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
-/// from the first level its views show on (`VICTORY_HELD_LEVELS=0`: whole,
-/// as before). Such a title describes every level of a texture and views it
-/// from the first one it holds; the memory of the larger ones is the next
-/// texture's, or nothing. Of two recorded world frames the levels some slot
-/// shows are 1.2 and 1.6 GB of the 6.3 and 6.7 GB of such host copies, and
-/// most of what was found "changed" and uploaded again was other textures'
-/// bytes.
+/// from the first level its views show on (`VICTORY_HELD_LEVELS=1`; off by
+/// default — whole texture). Such a title describes every level of a texture
+/// and views it from the first one it holds; the memory of the larger ones
+/// is the next texture's, or nothing. Of two recorded world frames the levels
+/// some slot shows are 1.2 and 1.6 GB of the 6.3 and 6.7 GB of such host
+/// copies, and most of what was found "changed" and uploaded again was other
+/// textures' bytes. Defaulting this on left faces/clothes muddy (~16% of
+/// bytes); set `=1` only when VRAM is the wall.
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1339,11 +1355,17 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// that starts at `first`: the smallest levels share a block and are read
 /// together; 0 where the larger ones lie between the smaller ones.
 pub(crate) fn read_from(layout: &victory_formats::texture::Layout, first: u32) -> u32 {
-    if layout.slices != 1 || layout.mips.is_empty() {
+    if layout.mips.is_empty() {
         return 0;
     }
+    let cap = if layout.slices > 1 {
+        layout.slice_size
+    } else {
+        layout.size
+    };
     let first = first.min(layout.first_tail_mip).min(layout.mips.len() as u32 - 1);
-    if layout.bytes_from(first) < layout.size { first } else { 0 }
+    let need = layout.bytes_from(first);
+    if need < cap { first } else { 0 }
 }
 
 /// The level a host copy begins at for views that start at `first`: one the
@@ -1377,20 +1399,66 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
-/// The bytes of title memory a placed texture with the resource description
-/// `desc` is read from for a view that starts at level `first`; `None` as
-/// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
+/// First array slice of a shader view (words 0..9 of a view descriptor).
 #[cfg(windows)]
+pub(crate) fn first_array_slice(view: &[u32; 10]) -> u32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    const TEXTURE_2D_ARRAY: u32 = D3D12_SRV_DIMENSION_TEXTURE2DARRAY.0 as u32;
+    const TEXTURE_CUBE_ARRAY: u32 = D3D12_SRV_DIMENSION_TEXTURECUBEARRAY.0 as u32;
+    if !matches!(view[1], TEXTURE_2D_ARRAY | TEXTURE_CUBE_ARRAY) {
+        return 0;
+    }
+    let mut words = *view;
+    words[0] = pc_format(words[0]);
+    // SAFETY: 40-byte host view layout.
+    let desc: D3D12_SHADER_RESOURCE_VIEW_DESC = unsafe {
+        std::ptr::from_ref(&words)
+            .cast::<D3D12_SHADER_RESOURCE_VIEW_DESC>()
+            .read_unaligned()
+    };
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: union member for this dimension.
+            unsafe { desc.Anonymous.Texture2DArray.FirstArraySlice }
+        }
+        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+            // SAFETY: union member for this dimension.
+            unsafe { desc.Anonymous.TextureCubeArray.First2DArrayFace }
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn first_array_slice(_view: &[u32; 10]) -> u32 {
+    0
+}
+
+/// The bytes of title memory a placed texture with the resource description
+/// `desc` is read from for a view that starts at level `first` and array slice
+/// `slice`; `None` as [`placed_bytes`]. Remembered: asked for every slot that
+/// is looked at.
+#[cfg(windows)]
+#[allow(dead_code)] // slice-aware callers use `placed_bytes_from_slice`
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    if first == 0 || !held_only() {
+    placed_bytes_from_slice(desc, first, 0)
+}
+
+#[cfg(windows)]
+pub(crate) fn placed_bytes_from_slice(
+    desc: &[u32; 14],
+    first: u32,
+    slice: u32,
+) -> Option<u64> {
+    if first == 0 && slice == 0 && !held_only() {
         return placed_bytes(desc);
     }
-    type Known = std::collections::HashMap<([u32; 14], u32), Option<u64>>;
+    type Known = std::collections::HashMap<([u32; 14], u32, u32), Option<u64>>;
     thread_local! {
         static KNOWN: std::cell::RefCell<Known> = std::cell::RefCell::default();
     }
     KNOWN.with(|known| {
-        *known.borrow_mut().entry((*desc, first)).or_insert_with(|| {
+        *known.borrow_mut().entry((*desc, first, slice)).or_insert_with(|| {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -1398,7 +1466,18 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
-            Some(layout.bytes_from(read_from(layout, first)).min(whole))
+            let mut bytes = if held_only() || first > 0 {
+                layout.bytes_from(read_from(layout, first)).min(whole)
+            } else {
+                whole
+            };
+            if layout.slices > 1 {
+                let cap = layout
+                    .slice_size
+                    .saturating_mul(u64::from(layout.slices.saturating_sub(slice)));
+                bytes = bytes.min(cap);
+            }
+            Some(bytes)
         })
     })
 }
@@ -1627,6 +1706,41 @@ fn fills(desc: &ResourceDesc) -> bool {
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Whether the console may place compression metadata (DCC, HTILE, …) after
+/// the texel plane: title memory must not be detiled as a plain albedo.
+fn compression_metadata_likely(desc: &ResourceDesc) -> bool {
+    const ALLOW_DCC: u32 = 0x400_000;
+    const DENY_COLOR: u32 = 0x100_000;
+    const ALLOW_DS: u32 = 2;
+    const DENY_HTILE: u32 = 0x8000_0000;
+    const DENY_DEPTH: u32 = 0x100_000;
+    const DENY_STENCIL: u32 = 0x200_000;
+    const FORCE_FMASK: u32 = 0x200;
+    desc.flags & ALLOW_DCC != 0 && desc.flags & DENY_COLOR == 0
+        || desc.flags & ALLOW_DS != 0
+            && desc.flags & DENY_HTILE == 0
+            && desc.flags & (DENY_DEPTH | DENY_STENCIL) == 0
+        || desc.flags & FORCE_FMASK != 0
+}
+
+/// Why a title texture's memory must not be detiled for upload; `None` if ok.
+#[cfg(windows)]
+pub(crate) fn title_texel_upload_block(desc: &ResourceDesc) -> Option<&'static str> {
+    if !fills(desc) {
+        return Some("host-rendered or unordered-access texture");
+    }
+    if compression_metadata_likely(desc) {
+        return Some("compression metadata plane likely (DCC/HTile/FMask)");
+    }
+    if desc.sample_count > 1 {
+        return Some("multisampled surface (FMask / EQAA metadata)");
+    }
+    if texture_layout(desc).is_some_and(|t| t.planes[0].layout.desc.swizzle.xor()) {
+        return Some("XOR swizzle (_T/_X); Scarlett pipe/bank tables not wired");
+    }
+    None
+}
+
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
@@ -1762,9 +1876,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // are made before the next submission runs.
         crate::descriptor::texture_made(this as usize);
     }
-    let now = crate::host::moment();
-    if r.host.used.load(Relaxed) != now {
-        r.host.used.store(now, Relaxed);
+    // The texture pass asks for copies it is uploading. That is not a
+    // sample: a draw or a list is. Counting the pass kept every resident
+    // texture "used" and the card never let one go (cutscene, 10.1/10.8 GB,
+    // 89k slots held back for room).
+    if !crate::descriptor::IN_TEXTURE_PASS.get() {
+        let now = crate::host::moment();
+        if r.host.used.load(Relaxed) != now {
+            r.host.used.store(now, Relaxed);
+        }
     }
     made.clone()
 }
@@ -2223,6 +2343,42 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// How long a host copy of a texture the title fills may sit, and how many
+/// bytes to let go, from the card's line ([`room`]). `most` of [`u64::MAX`]
+/// means the card is under that line: nothing is dropped for pressure.
+#[cfg(windows)]
+fn pressure(memory: Option<[u64; 4]>) -> (u64, u64) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP
+        .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+    match memory {
+        Some([budget, used, ..]) if keep => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept()
+                + targets_room_kept();
+            crate::host::vram_keep_below(budget, used, room_line(budget))
+        }
+        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
+    }
+}
+
+/// While the card is over its line, let go of host copies nothing still
+/// names. Nulling descriptor slots here blanked albedo that was already on
+/// screen and did not free a useful amount of the card. The idle sweep drops
+/// a copy only when no list and no slot holds it.
+///
+/// Once a frame. Called from the texture pass when the card is over its line.
+#[cfg(windows)]
+pub(crate) fn make_room() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
+    let_go_idle();
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2266,18 +2422,7 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
-    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let keep = *KEEP
-        .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
-    let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => {
-            let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
-        }
-        _ => (crate::host::vram_idle_ms(memory), u64::MAX),
-    };
+    let (idle_ms, most) = pressure(memory);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -3129,6 +3274,25 @@ pub(crate) extern "system" fn unregister_page_pool(_: This, handle: usize) -> HR
 /// enhanced barriers. GPU addresses are CPU addresses, so the resource is
 /// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
 /// description; its sampler feedback region is not needed.
+/// `ID3D12Device11::CreatePlacedResourceX1` (device slot 130 / 0x410 per
+/// `d3d12_xs.h`): placed resource at a title-owned VA with barrier layout.
+/// Forwards to [`create_at_address`] (no DMA DCC path yet).
+pub(crate) extern "system" fn create_placed_x1(
+    device: This,
+    address: u64,
+    desc: *const ResourceDesc,
+    layout: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!("CreatePlacedResourceX1: forwarding to create_at_address (DMA DCC still open)");
+    }
+    create_at_address(device, address, desc, layout, clear, iid, out)
+}
+
 pub(crate) extern "system" fn create_at_address(
     _: This,
     address: u64,

@@ -96,7 +96,8 @@
 
 **In the game**
 
-- **F1** brings up the settings menu (arrow keys pick and change, Enter does
+- **F11** toggles borderless full screen (Alt+Enter is off on purpose for DLSS
+  frame generation; use F11 instead). **F1** brings up the settings menu (arrow keys pick and change, Enter does
   it): DLSS, frame generation, frame rate cap and more.
 - **F3** hides or shows the stats panel (on by default: frame rate, frame
   generation, draws, GPU and memory numbers).
@@ -284,7 +285,7 @@ and with `CS_CollectTriangles_Meshlets` left out on wave32 hosts:
 |---|---|
 | Cold open / first minutes | about **3–8 fps** while `making` is hundreds (driver compiling pipelines) |
 | After pipelines catch up (`making 0`) | about **24–27 fps** rendered (~37–42 ms/frame) in interior scenes |
-| Steady drops | about **420–470** draws/frame still dropped; about **640** left out on purpose (ray-tracing passes without the BVH builder, plus meshlet collect on wave32) |
+| Steady drops | about **420–470** draws/frame still dropped; with BVH off about **~1000** `CS_RaytracingResolve` leave-outs/frame are normal, plus meshlet collect on wave32 |
 | Frame generation on RTX 40 | **2x** at most (asking for 3x is clamped by the driver) |
 
 `victory warm` after a play session cuts the cold stutter on the next start.
@@ -292,10 +293,10 @@ foxhound's own 4070 SUPER numbers remain in `docs/README-foxhound.md`.
 
 What is known to be wrong:
 
-- **No ray tracing.** The title's own is off (`VICTORY_BVH_BUILDER=1`, or the
-  menu's RAY TRACING, turns it on: slow and with a broken picture on this
-  base). An estimate stands in for indirect light and reflections. Those
-  passes show up as `left_out` in the live fault log.
+- **No ray tracing by default.** Title BVH (`XboxBvhBuilder.dll`, not XDXR) is
+  opt-in only (`-RayTracing` / F1 / `VICTORY_BVH_BUILDER=1`) — enabling it has
+  hard-hung / powered off hosts while the AS size race is open. Ambient
+  estimates stand in; ~1000 resolve leave-outs/frame with BVH off are expected.
 - **Some draws still drop with `making 0`.** Host views, texture room, and
   other unfinished paths. The wave64 meshlet collect
   (`6b82bc7d22016cb5`) is left out on 32-lane hosts instead of failing
@@ -358,11 +359,12 @@ fork has always had; its options:
 | `-NoFrameGenReady` | frame generation only with `-FrameGen` (it is otherwise made ready at every start, so the menu can switch it) |
 | `-FgType auto` / `dlss` / `fsr` | which frame generation (see the top of this page); FSR 3's DLLs from `VICTORY_FIDELITYFX_DIR`, else `amd-sdk\FidelityFX\bin` here |
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
+| `-RayTracing` | title BVH builder (unsafe while AS size race is open; off by default) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
 
 What the F1 menu saved (`victory-settings.txt`) goes over these at every start;
-delete that file to go back to them. Full screen: start the game, then run
-`.\scripts\fullscreen.ps1` in another window. Logs go to
+delete that file to go back to them. Full screen: **F11** in the game (borderless;
+`.\scripts\fullscreen.ps1` still works from another window). Logs go to
 `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
 
 ## How it works, and the findings
@@ -383,7 +385,7 @@ A tree of other people's work with a little on top; the history is kept.
 
 - **[trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)**
   — we benefited from this project as our main NVIDIA-tuned source (DLSS, frame
-  generation, F1/F3, RTX fixes and packaging).
+  generation, F1/F3/F11, RTX fixes and packaging).
 - **[foxhound](https://github.com/readmet3xt-lab/foxhound)** by
   readmet3xt-lab: the base of this fork since 2026-11-26, and through it:
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its

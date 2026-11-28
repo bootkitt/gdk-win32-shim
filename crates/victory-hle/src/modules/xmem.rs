@@ -274,6 +274,50 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+const D3D_ALLOCATOR: u64 = 128;
+
+/// Names for D3D GPU `dwObjectType` (`d3d12x-xmemalloc-objecttypes.md`).
+fn d3d_object_name(object_type: u64) -> &'static str {
+    match object_type {
+        0 => "Unspecified",
+        1 => "CommandBuffer",
+        4 => "Resource",
+        5 => "DynamicResource",
+        6 => "StagingResource",
+        15 => "Shader",
+        19 => "Presentable",
+        22 => "TiledResource",
+        23 => "Low4GBCachedCoherent",
+        64..=75 => "D3D12CpuObject",
+        100..=117 => "D3D12Object",
+        122 => "TiledResourceLayout",
+        124 => "TileMappingData",
+        _ => "Other",
+    }
+}
+
+/// With `VICTORY_D3D_XMEM_TYPES=1`, log large or typed D3D allocations (PIX
+/// object types from `d3d12x-xmemalloc-objecttypes.md`).
+fn maybe_log_d3d_alloc(size: usize, attributes: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_D3D_XMEM_TYPES").is_some_and(|v| v != "0")) {
+        return;
+    }
+    if (attributes >> 16) & 0xff != D3D_ALLOCATOR {
+        return;
+    }
+    let object_type = attributes & 0x3fff;
+    let notable = matches!(object_type, 4 | 6 | 19 | 22 | 122 | 124) || size >= 32 << 20;
+    if notable {
+        tracing::info!(
+            size,
+            object_type,
+            object = d3d_object_name(object_type),
+            "D3D XMemAlloc"
+        );
+    }
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -358,13 +402,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let user = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
         user.cast()
-    }
+    };
+    maybe_log_d3d_alloc(size, attributes);
+    user
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.

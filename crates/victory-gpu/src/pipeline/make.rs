@@ -12,14 +12,15 @@
 //! bake) are there at once as before; past the budget a draw or dispatch
 //! whose pipeline is not ready is dropped, as an untranslated one is.
 //!
-//! The default budget is half a second per title frame. A pass the title
-//! runs only once and whose pipeline takes longer is lost. Passes over the
-//! screen (no vertex input, no depth) have workers and a longer budget of
-//! their own ([`screen_budget`]): the title fills its lighting tables with
-//! such draws once, at the world's first frame, and behind a world's worth of
-//! pipelines they were dropped; that run had no lamps and no diffuse light to
-//! its end (run textures-d2, the first after a new translation; Belobug
-//! 18e57db8 found the same).
+//! The default budget is 80 ms per title frame. A non-screen pipeline that
+//! still is not ready after half of that is not waited for again until its
+//! compile finishes. A pass the title runs only once and whose pipeline takes
+//! longer is lost. Passes over the screen (no vertex input, no depth) have
+//! workers and a longer budget of their own ([`screen_budget`]): the title
+//! fills its lighting tables with such draws once, at the world's first
+//! frame, and behind a world's worth of pipelines they were dropped; that
+//! run had no lamps and no diffuse light to its end (run textures-d2, the
+//! first after a new translation; Belobug 18e57db8 found the same).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -48,6 +49,9 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// A non-screen wait already used half its budget and the pipeline was
+    /// still compiling. Later frames drop it at once until the compile ends.
+    missed_wait: AtomicBool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -146,12 +150,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         if builder {
             return false;
         }
-        // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
-        // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
+        // Without VICTORY_BVH_BUILDER=1, ~1,000 CS_RaytracingResolve dispatches
+        // per frame shade no hits (expected leave-out, not a fault). Skip host
+        // compile unless VICTORY_RT_RESOLVE=1.
         std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
     });
     if skip_rt && named(shaders, b"CS_RaytracingResolve") {
-        return Some("shades ray-tracing hits without BVH, left out");
+        return Some("CS_RaytracingResolve without BVH builder (~1k/frame leave-out is normal), left out");
     }
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
@@ -213,6 +218,7 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            missed_wait: AtomicBool::new(false),
         }
     }
 
@@ -277,7 +283,7 @@ fn wait_budget() -> Duration {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(80);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
@@ -357,6 +363,25 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
+/// `PrefetchPipelineStateX`: the console warms shader I$ ; here we promote
+/// host compile so a soon-to-draw PSO is already in flight.
+pub(crate) fn prefetch(p: &Arc<Pending>) {
+    if p.left_out.is_some() || p.shaders.is_empty() {
+        return;
+    }
+    start(p, EARLY);
+}
+
+/// Structure-builder stages with `VICTORY_BVH_BUILDER=1`: start host compile
+/// at creation (REQUESTED) so the all-or-none gate does not compile 50+
+/// programs on the first builder dispatch.
+pub(crate) fn want(p: &Arc<Pending>) {
+    if p.left_out.is_some() || p.shaders.is_empty() {
+        return;
+    }
+    start(p, REQUESTED);
+}
+
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
 /// use. Counted only when a wait had ended, the budget was one per thread:
@@ -370,11 +395,19 @@ fn shared_budget() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
 }
 
+/// Non-screen draws that skipped a second wait because the compile was still
+/// running ([`Pending::missed_wait`]).
+static SKIPPED_REPEAT: AtomicU64 = AtomicU64::new(0);
+
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
+        return;
+    }
+    if !screen && p.missed_wait.load(Ordering::Acquire) {
+        SKIPPED_REPEAT.fetch_add(1, Ordering::Relaxed);
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -408,6 +441,10 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    if !screen && p.made.get().is_none() && waited >= budget / 2 {
+        // A multi-second compile must not spend the frame budget again next frame.
+        p.missed_wait.store(true, Ordering::Release);
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

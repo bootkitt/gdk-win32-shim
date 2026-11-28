@@ -450,10 +450,17 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = pipeline::create_wrapped_stream as *const (); // 0x1c8
+    // Scarlett ID3D12Device: CreateDerivedGraphics 0x1b8, SerializeGraphics
+    // 0x1c0, DeserializeGraphics 0x1c8, CreateGraphicsX 0x1e0, CreateSamplerX
+    // 0x1e8, CreateComputeX 0x1f0, CreateDerivedCompute 0x1f8,
+    // DeserializeCompute 0x218. Serialize* stay unimplemented (offline tool).
+    f[55] = pipeline::create_derived_graphics as *const (); // 0x1b8
+    f[57] = pipeline::create_wrapped_stream as *const (); // 0x1c8 DeserializeGraphics*
+    f[60] = pipeline::create_graphics_x as *const (); // 0x1e0
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = pipeline::create_wrapped_stream as *const (); // 0x218
+    f[63] = pipeline::create_derived_compute as *const (); // 0x1f8
+    f[67] = pipeline::create_wrapped_stream as *const (); // 0x218 DeserializeCompute*
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
@@ -467,9 +474,11 @@ static FUNCTIONS: Table<160> = {
     f[79] = frame::schedule as *const (); // 0x278
     f[80] = frame::wait as *const (); // 0x280
     f[81] = frame::statistics as *const (); // 0x288
+    f[82] = pipeline::guest_library::create as *const (); // 0x290 CreatePipelineLibrary
     f[86] = pipeline::create_stream as *const (); // 0x2b0
     f[108] = resource::allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
+    f[130] = resource::create_placed_x1 as *const (); // 0x410 CreatePlacedResourceX1
     f[133] = resource::create_at_address as *const (); // 0x428
     Table(f)
 };

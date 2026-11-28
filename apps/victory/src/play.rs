@@ -253,20 +253,47 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// What AUTO picks from dedicated VRAM, in MiB. Ray tracing stays off:
+/// the builder's compacted-size race resets some PCs.
+fn card_profile(mb: u32) -> (&'static str, bool, &'static str, Option<u32>) {
+    // (picture, series s, dlss, framegen times; None is ready but off)
+    if mb <= 8192 {
+        ("1440", true, "performance", None)
+    } else if mb <= 12288 {
+        ("1440", true, "performance", Some(2))
+    } else {
+        ("1080to1440", false, "performance", Some(2))
+    }
+}
+
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
-fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
+/// `card_mb`: dedicated VRAM when THIS PC is AUTO. `None` leaves the menu's lines.
+fn settings(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    card_mb: Option<u32>,
+) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
-    let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
-    let dlss = saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss);
+    let card_auto = saved("VICTORY_MENU_CARD").is_none_or(|c| c != "manual");
+    let picked = card_mb.filter(|_| card_auto).filter(|mb| *mb > 0).map(|mb| card_profile(mb));
+    let series_s = picked.map(|p| p.1).unwrap_or_else(|| saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s"));
+    let res = picked.map(|p| p.0).unwrap_or_else(|| saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res));
+    let dlss = picked.map(|p| p.2).unwrap_or_else(|| saved("VICTORY_MENU_DLSS").filter(|d| DLSS_MODES.contains(d)).unwrap_or(&o.dlss));
     // 0: off; 2 to 6: that many frames shown for each one rendered (1, from an older file: 2).
     let (mut framegen, mut times) = (o.framegen.is_some(), o.framegen.unwrap_or(2));
     if let Some(saved) = saved("VICTORY_MENU_FRAMEGEN") {
         let n = saved.parse::<u32>().ok().filter(|n| (1..=6).contains(n));
         framegen = n.is_some();
         if let Some(n) = n.filter(|n| *n >= 2) {
+            times = n;
+        }
+    }
+    if let Some(profile) = picked {
+        framegen = profile.3.is_some();
+        if let Some(n) = profile.3 {
             times = n;
         }
     }
@@ -342,6 +369,13 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
     set("VICTORY_MENU_FRAMEGEN", &framegen_x.unwrap_or(0).to_string());
     set("VICTORY_MENU_FG_TYPE", fg_type);
     set("VICTORY_MENU_FPS", &fps.to_string());
+    set("VICTORY_MENU_CARD", if card_auto { "auto" } else { "manual" });
+    if let Some(mb) = card_mb.filter(|_| card_auto) {
+        set("VICTORY_CARD_MB", &mb.to_string());
+        if mb <= 8192 {
+            set("VICTORY_TEXTURE_ROOM_PERCENT", "72");
+        }
+    }
     (s, series_s)
 }
 
@@ -746,42 +780,10 @@ fn mod_dlls(here: &Path) -> Vec<String> {
     NAMES.iter().filter(|n| here.join(n).is_file()).map(|n| (*n).to_owned()).collect()
 }
 
-/// How long the first start of a new victory.exe plays before it restarts.
-const WARMUP_SECONDS: u32 = 20;
-
-/// The file that says this victory.exe (its bytes) had its warm-up start:
-/// `%LOCALAPPDATA%\victory\warmed\<hash>`. `None`: the exe could not be read.
-fn warmup_mark(home: &Path, program: &Path) -> Option<PathBuf> {
-    let bytes = std::fs::read(program).ok()?;
-    let hash = blake3::hash(&bytes).to_hex();
-    Some(home.join("warmed").join(&hash.as_str()[..16]))
-}
-
-/// For `victory run` (PowerShell launchers): same first-start warm-up as
-/// [`prepare`], when the environment does not already name one. A new
-/// `victory.exe` otherwise stays at about 14 fps until the process is
-/// restarted by hand.
-pub(crate) fn ensure_warmup_for_run() {
-    if std::env::var_os("VICTORY_WARMUP_RESTART").is_some() {
-        return;
-    }
-    let Ok(program) = std::env::current_exe() else { return };
-    let Ok(home) = home() else { return };
-    let Some(mark) = warmup_mark(&home, &program) else { return };
-    if mark.exists() {
-        return;
-    }
-    if let Some(parent) = mark.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    println!("First start of this version of victory.exe: the game restarts by itself after {WARMUP_SECONDS} seconds,");
-    println!("once (a new version's first run otherwise stays at about 14 fps).");
-    // SAFETY: called once before title threads start; no other thread reads these yet.
-    unsafe {
-        std::env::set_var("VICTORY_WARMUP_RESTART", WARMUP_SECONDS.to_string());
-        std::env::set_var("VICTORY_WARMUP_MARK", &mark);
-    }
-}
+/// Formerly auto-restarted the title once per new `victory.exe` to warm the
+/// driver's program cache. Removed: it burned load time and fired before the
+/// world was useful. Restart by hand if a fresh build stays stuck ~14 fps.
+pub(crate) fn ensure_warmup_for_run() {}
 
 /// What a start needs once its settings are in the environment.
 pub(crate) struct Ready {
@@ -826,7 +828,18 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         offer_dlss();
     }
     let streamline = streamline_dir(&here);
-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let card_mb = victory_hle::streamline::adapter_vram().map(|(_, mb)| mb);
+    let (mut s, series_s) = settings(o, &menu, streamline.as_deref(), card_mb);
+    if s.get("VICTORY_MNK").is_none_or(|v| v != "0") {
+        s.insert("VICTORY_MNK".to_owned(), "1".to_owned());
+        let binds = home.join("bindings.ini");
+        if !binds.is_file() {
+            let _ = std::fs::write(&binds, include_str!("../../../bindings.ini"));
+        }
+        if binds.is_file() {
+            s.insert("VICTORY_MNK_BINDINGS".to_owned(), binds.to_string_lossy().into_owned());
+        }
+    }
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
@@ -857,18 +870,6 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
         && let Some(dll) = mfg_dll()
     {
         s.insert("VICTORY_MFG_UNLOCKER_DLL".to_owned(), dll.to_string_lossy().into_owned());
-    }
-    // The first start of this victory.exe (no mark for its bytes yet): the game plays a little
-    // and starts again by itself (crates\victory-gpu\src\host\menu.rs, `warmup`), since a new
-    // exe's first run stays at about 14 fps. `--set VICTORY_WARMUP_RESTART=0`: not done.
-    if !s.contains_key("VICTORY_WARMUP_RESTART")
-        && let Some(mark) = warmup_mark(&home, &program)
-        && !mark.exists()
-    {
-        println!("First start of this version of victory.exe: the game restarts by itself after {WARMUP_SECONDS} seconds,");
-        println!("once (a new version's first run otherwise stays at about 14 fps).");
-        s.insert("VICTORY_WARMUP_RESTART".to_owned(), WARMUP_SECONDS.to_string());
-        s.insert("VICTORY_WARMUP_MARK".to_owned(), mark.to_string_lossy().into_owned());
     }
     // Where the menu saves, and how it starts the title again (`--set` is not carried over).
     let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "''"));
@@ -940,7 +941,7 @@ mod tests {
     #[test]
     fn a_plain_start_is_the_launchers() {
         let dir = Path::new(r"C:\nvidia");
-        let (s, series_s) = settings(&options(), &[], Some(dir));
+        let (s, series_s) = settings(&options(), &[], Some(dir), None);
         assert!(!series_s);
         for (k, v) in SETTINGS {
             assert_eq!(s.get(*k).map(String::as_str), Some(*v), "{k}");
@@ -959,7 +960,7 @@ mod tests {
 
     #[test]
     fn without_nvidias_files_there_is_no_dlss() {
-        let (s, _) = settings(&options(), &[], None);
+        let (s, _) = settings(&options(), &[], None, None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(!s.contains_key("VICTORY_DLSS") && !s.contains_key("VICTORY_FRAMEGEN"));
         assert_eq!(get("VICTORY_MENU_DLSS"), Some("off"));
@@ -974,14 +975,14 @@ mod tests {
         let mut o = options();
         o.framegen = Some(3);
         let menu = parse_menu("VICTORY_MENU_FG_TYPE=fsr\r\n");
-        let (s, _) = settings(&o, &menu, Some(Path::new("x")));
+        let (s, _) = settings(&o, &menu, Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (Some("1"), None));
         assert_eq!((get("VICTORY_FSR_FRAMEGEN"), get("VICTORY_FRAMEGEN_X")), (Some("1"), Some("3")));
         assert_eq!((get("VICTORY_MENU_FG_TYPE"), get("VICTORY_MENU_FRAMEGEN")), (Some("fsr"), Some("3")));
         // dlss: no FSR 3
         o.fg_type = "dlss".to_owned();
-        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let (s, _) = settings(&o, &[], Some(Path::new("x")), None);
         assert_eq!((s.get("VICTORY_FRAMEGEN").map(String::as_str), s.get("VICTORY_FSR_FRAMEGEN")), (Some("1"), None));
     }
 
@@ -992,7 +993,7 @@ mod tests {
              VICTORY_MENU_DLSS=performance\r\nVICTORY_MENU_FPS=60\r\nVICTORY_BVH_BUILDER=\r\n\
              VICTORY_AMBIENT=0.5\r\nVICTORY_EARLY_DEPTH=\r\nnot a setting=1\r\n",
         );
-        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")));
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert!(series_s);
         // the Series S profile has no picture size of its own
@@ -1011,13 +1012,40 @@ mod tests {
         let mut o = options();
         (o.res, o.dlss, o.framegen, o.fps) = ("1080to1440".to_owned(), "off".to_owned(), Some(4), 30);
         o.more = vec!["VICTORY_AMBIENT=0".to_owned(), "VICTORY_NEW = 2".to_owned()];
-        let (s, _) = settings(&o, &[], Some(Path::new("x")));
+        let (s, _) = settings(&o, &[], Some(Path::new("x")), None);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get("VICTORY_RENDER_1080P"), get("VICTORY_NATIVE_1440P")), (Some("1"), None));
         // no DLSS, so no frame generation either
         assert_eq!((get("VICTORY_DLSS"), get("VICTORY_FRAMEGEN")), (None, None));
         assert_eq!(get("VICTORY_FRAME_INTERVAL_US"), Some("33333"));
         assert_eq!((get("VICTORY_AMBIENT"), get("VICTORY_NEW")), (Some("0"), Some("2")));
+    }
+
+    #[test]
+    fn this_pc_follows_dedicated_vram() {
+        let (s, series_s) = settings(&options(), &[], Some(Path::new("x")), Some(12282));
+        assert!(series_s);
+        assert_eq!(s.get("VICTORY_NATIVE_1440P").map(String::as_str), None);
+        assert_eq!(
+            (s.get("VICTORY_DLSS_MODE").map(String::as_str), s.get("VICTORY_FRAMEGEN_X").map(String::as_str)),
+            (Some("performance"), Some("2"))
+        );
+        assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("80"));
+        assert_eq!(s.get("VICTORY_MENU_CARD").map(String::as_str), Some("auto"));
+        assert_eq!(s.get("VICTORY_BVH_BUILDER").map(String::as_str), None);
+        let (s, series_s) = settings(&options(), &[], Some(Path::new("x")), Some(8192));
+        assert!(series_s);
+        assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("0"));
+        assert_eq!(s.get("VICTORY_TEXTURE_ROOM_PERCENT").map(String::as_str), Some("72"));
+        let (s, series_s) = settings(&options(), &[], Some(Path::new("x")), Some(16384));
+        assert!(!series_s);
+        assert_eq!(s.get("VICTORY_RENDER_1080P").map(String::as_str), Some("1"));
+        assert_eq!(s.get("VICTORY_FRAMEGEN_X").map(String::as_str), Some("2"));
+        let menu = parse_menu("VICTORY_MENU_CARD=manual\r\nVICTORY_MENU_CONSOLE=series-x\r\nVICTORY_MENU_DLSS=quality\r\n");
+        let (s, series_s) = settings(&options(), &menu, Some(Path::new("x")), Some(12282));
+        assert!(!series_s);
+        assert_eq!(s.get("VICTORY_DLSS_MODE").map(String::as_str), Some("quality"));
+        assert_eq!(s.get("VICTORY_MENU_CARD").map(String::as_str), Some("manual"));
     }
 
     /// AMD's files are offered only to cards without DLSS Frame Generation (or FSR 3 chosen).

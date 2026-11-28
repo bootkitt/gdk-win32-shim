@@ -48,6 +48,11 @@
 //! is not all its own when the host copy is made (`resource.rs` `hosted`);
 //! every other texture is made as before. Off unless
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
+//!
+//! GDK SFS (`newfeatures/sfs/*`) drives streaming from hardware MinMip sampler
+//! feedback into per-tile residency. This title path is view-driven mips plus
+//! `UpdateTileMappings` and [`crate::descriptor::host::levels_waiting`] when
+//! heaps are full — no `CreateSamplerFeedback*` recording (stub in `replay/record.rs`).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};

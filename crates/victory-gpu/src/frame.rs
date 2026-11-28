@@ -17,10 +17,10 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::object::{HRESULT, S_FALSE, S_OK, This};
+use crate::object::{E_INVALIDARG, HRESULT, S_FALSE, S_OK, This};
 
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
@@ -56,12 +56,41 @@ fn parse_ms(spec: &str) -> Option<Duration> {
 struct Clock {
     start: Instant,
     interval: Duration,
+    /// Pipeline depth from `SetFrameIntervalX` (intervals allowed per frame).
+    period: u32,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
 static FRAME: AtomicU64 = AtomicU64::new(0);
+/// Last `PresentX` call (`QueryPerformanceCounter`), for `GetFrameStatisticsX`.
+static PRESENT_CALL_QPC: AtomicU64 = AtomicU64::new(0);
+/// `PresentX` completions (may differ slightly from origin frame waits).
+static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+fn qpc() -> u64 {
+    let mut v = 0i64;
+    // SAFETY: plain counter query.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut v) };
+    v as u64
+}
+
+#[cfg(not(windows))]
+fn qpc() -> u64 {
+    0
+}
+
+/// Called when the title enters `PresentX` (before host copy).
+pub(crate) fn note_present_call() {
+    PRESENT_CALL_QPC.store(qpc(), Ordering::Relaxed);
+}
+
+/// Called when `PresentX` completes on the host path.
+pub(crate) fn note_present_done() {
+    PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -113,6 +142,7 @@ pub(crate) extern "system" fn set_interval(
     *clock() = Some(Clock {
         start: Instant::now(),
         interval,
+        period,
         first,
     });
     S_OK
@@ -126,6 +156,12 @@ pub(crate) extern "system" fn schedule(
     _list: *const u8,
     _flags: u32,
 ) -> HRESULT {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "ScheduleFrameEventX: no-op on host (pacing uses WaitForFrameEventX / VICTORY_FRAME_INTERVAL_MS)"
+        );
+    }
     S_OK
 }
 
@@ -156,6 +192,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: asked().or_else(interval_override).unwrap_or(SIXTIETH),
+        period: 1,
         first: 0,
     });
     if c.interval.is_zero() {
@@ -319,19 +356,207 @@ mod pace {
     }
 }
 
-/// Device method: no statistics are kept, so none are returned.
+/// Types the console can report (`D3D12XBOX_FRAME_STATISTICS_TYPE`).
+const STAT_INTERVAL: u32 = 0x1;
+const STAT_EVENT: u32 = 0x2;
+const STAT_RENDER: u32 = 0x100;
+const STAT_PRESENT: u32 = 0x1_000;
+/// History depth per GDK `GetFrameStatisticsX` remarks.
+const STAT_HISTORY: u64 = 17;
+
+/// One `D3D12XBOX_FRAME_STATISTICS` entry (`d3d12_xs.h`).
+#[repr(C)]
+struct FrameStat {
+    kind: u32,
+    _pad: u32,
+    body: [u8; 48],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct IntervalStat {
+    length_us: u32,
+    period: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct EventStat {
+    event_type: u32,
+    wait_call: u64,
+    signal: u64,
+    wait_return: u64,
+    offset_us: u32,
+    signal_flags: u32,
+    stat_flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct RenderStat {
+    plane: u8,
+    write_done: u64,
+    busy: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PresentStat {
+    plane: u8,
+    plane_count: u8,
+    view_count: u8,
+    _pad: u8,
+    present_call: u64,
+    queue: u64,
+    present_return: u64,
+    gpu_process: u64,
+    queued: u8,
+    _pad2: [u8; 7],
+    swap_mask: u16,
+    flags: u32,
+}
+
+const _: () = assert!(size_of::<FrameStat>() == 56);
+
+fn write_stat<T: Copy>(kind: u32, payload: T) -> FrameStat {
+    let mut body = [0u8; 48];
+    // SAFETY: `payload` is plain data; body is large enough for console entries we emit.
+    unsafe {
+        std::ptr::write(
+            body.as_mut_ptr().cast::<T>(),
+            payload,
+        );
+    }
+    FrameStat {
+        kind,
+        _pad: 0,
+        body,
+    }
+}
+
+/// Device `GetFrameStatisticsX`: only fields we can derive honestly — frame
+/// interval from our clock, origin wait times on the token, `PresentX` call
+/// time and present count. No DISPLAY / INPUT / power-scaling / GPU-busy /
+/// adaptive schedule shift (would lie about latency feedback).
 pub(crate) extern "system" fn statistics(
     _: This,
-    _token: u64,
-    _kinds: u32,
+    token: u64,
+    kinds: u32,
     count: *mut u32,
-    _out: *mut u8,
+    out: *mut u8,
 ) -> HRESULT {
-    if !count.is_null() {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
+    let frame = current();
+    if token == 0 || token > frame {
+        return E_INVALIDARG;
+    }
+    if frame.saturating_sub(token) >= STAT_HISTORY {
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
+        return S_FALSE;
     }
-    S_OK
+    if kinds == 0 {
+        return E_INVALIDARG;
+    }
+    let room = unsafe { count.read() } as usize;
+    if out.is_null() && room > 0 {
+        return E_INVALIDARG;
+    }
+    let mut written = 0usize;
+    let mut emit = |stat: FrameStat| {
+        if written >= room {
+            return;
+        }
+        if !out.is_null() {
+            // SAFETY: caller sized the array for `room` entries.
+            unsafe {
+                out.add(written * size_of::<FrameStat>())
+                    .cast::<FrameStat>()
+                    .write(stat);
+            }
+        }
+        written += 1;
+    };
+    if kinds & STAT_INTERVAL != 0 {
+        let (length_us, period, flags) = interval_report();
+        emit(write_stat(
+            STAT_INTERVAL,
+            IntervalStat {
+                length_us,
+                period,
+                flags,
+            },
+        ));
+    }
+    if kinds & STAT_EVENT != 0 && token == frame {
+        emit(write_stat(
+            STAT_EVENT,
+            EventStat {
+                event_type: ORIGIN,
+                wait_call: 0,
+                signal: 0,
+                wait_return: 0,
+                offset_us: 0,
+                signal_flags: 0,
+                stat_flags: 0,
+            },
+        ));
+    }
+    if kinds & STAT_PRESENT != 0 {
+        let call = PRESENT_CALL_QPC.load(Ordering::Relaxed);
+        if call != 0 && token >= frame.saturating_sub(1) {
+            emit(write_stat(
+                STAT_PRESENT,
+                PresentStat {
+                    plane: 0,
+                    plane_count: 1,
+                    view_count: 1,
+                    _pad: 0,
+                    present_call: call,
+                    queue: call,
+                    present_return: call,
+                    gpu_process: 0,
+                    queued: PRESENTS.load(Ordering::Relaxed).min(255) as u8,
+                    _pad2: [0; 7],
+                    swap_mask: 1,
+                    flags: 0,
+                },
+            ));
+        }
+    }
+    if kinds & STAT_RENDER != 0 {
+        // Stub: no per-frame GPU write-complete / busy telemetry on the host.
+    }
+    // DISPLAY / INPUT / power scaling intentionally omitted (no flip scan-out).
+
+    // SAFETY: checked non-null.
+    unsafe { count.write(written as u32) };
+    if written == 0 {
+        S_FALSE
+    } else {
+        S_OK
+    }
+}
+
+/// What we advertise for `FRAME_INTERVAL` statistics (zero flags: no phase shift).
+fn interval_report() -> (u32, u32, u32) {
+    let c = clock();
+    let Some(c) = c.as_ref() else {
+        return (
+            SIXTIETH.as_micros() as u32,
+            1,
+            0,
+        );
+    };
+    (
+        c.interval.as_micros() as u32,
+        c.period.max(1),
+        0,
+    )
 }
 
 #[cfg(test)]

@@ -2303,10 +2303,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic(1).or_else(|| crate::host::wait_for_slots(|| host.dynamic(1))) else {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -2377,10 +2374,7 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
+                let Some(index) = host.dynamic(1).or_else(|| crate::host::wait_for_slots(|| host.dynamic(1))) else {
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -2782,7 +2776,8 @@ impl State {
             if let View::Placed(false, desc_words, desc) = &view {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 first = crate::resource::first_mip(desc);
-                let len = crate::resource::placed_bytes_from(desc_words, first).unwrap_or(1);
+                let slice = crate::resource::first_array_slice(desc[..10].try_into().unwrap_or(&[0; 10]));
+                let len = crate::resource::placed_bytes_from_slice(desc_words, first, slice).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
                     // Not there (yet): what the console reads there is no
                     // texture either.
@@ -3138,9 +3133,12 @@ impl State {
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
+        static AWAY_THIS_FRAME: AtomicU64 = AtomicU64::new(0);
+        static AWAY_LAST_FRAME: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            AWAY_LAST_FRAME.store(AWAY_THIS_FRAME.swap(0, Ordering::Relaxed), Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -3150,6 +3148,13 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         let mut room = crate::resource::room(memory);
+        // Over the line: drop host copies nothing has sampled since the
+        // pressure idle (a descriptor may still name them). Xbox leaves
+        // that page unmapped; the next view uploads it again.
+        if !room {
+            crate::resource::make_room();
+            room = crate::resource::room(memory);
+        }
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -3248,9 +3253,27 @@ impl State {
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // Cutscenes often sit at a few hundred due slots (faces/clothes), not 1024+:
+        // engage catch-up sooner so SHOW_AFTER neutrals clear in seconds, not minutes.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        static CATCHUP_DUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let catchup_due = *CATCHUP_DUE.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_CATCHUP_DUE")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(64)
+        });
+        // census: [0] queued, [1] due, [2] waiting for memory, …
+        let (queued, waiting_for_memory) = (census[0], census[2]);
+        let away_last_frame = AWAY_LAST_FRAME.load(Ordering::Relaxed);
+        let catchup_due_u64 = catchup_due as u64;
+        let catchup_backlog = on_time >= catchup_due
+            || queued >= catchup_due_u64
+            || waiting_for_memory >= catchup_due_u64
+            || away_last_frame >= catchup_due_u64;
+        let (per_frame, span) =
+            if catchup && catchup_backlog { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -3265,13 +3288,24 @@ impl State {
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
-            crate::residency::prefetch_limit(
+            let capped = crate::residency::prefetch_limit(
                 bytes_at_most,
                 crate::residency::pressured(),
                 crate::residency::critical_commit(),
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
-            )
+            );
+            // Under host pressure but not commit crisis, still honour catch-up
+            // triple-budget when the queue is deep (faces/windows class backlog).
+            if catchup_backlog
+                && catchup
+                && crate::residency::pressured()
+                && !crate::residency::critical_commit()
+            {
+                capped.max((per_frame / 2).min(bytes_at_most))
+            } else {
+                capped
+            }
         };
 
         let began = std::time::Instant::now();
@@ -3367,6 +3401,8 @@ impl State {
                         bytes = len,
                         frames_after_upload = frame.saturating_sub(uploaded),
                         looks,
+                        write,
+                        recheck_dropped = crate::descriptor::host::recheck_dropped(),
                         changed = n + 1,
                         "a texture picked by index changed after its upload with nothing to tell of it: uploaded again"
                     );
@@ -3379,20 +3415,25 @@ impl State {
             if let Some(View::Placed(false, resource, desc)) = &held {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
-                let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
+                let slice = crate::resource::first_array_slice(desc[..10].try_into().unwrap_or(&[0; 10]));
+                let len = crate::resource::placed_bytes_from_slice(resource, first, slice).unwrap_or(1);
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
+                    AWAY_THIS_FRAME.fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::AWAY);
-                    // Streamed out: what the slot showed is let go.
-                    rest(0, || host.texture_slot_gone(index));
-                    tells.tell(index, write, Told::Later(frame, most));
+                    // Streamed out: what the slot showed is let go (after grace).
+                    let gone = rest(0, || host.texture_slot_gone(index));
+                    let soon = 1 + (usize::try_from(index.wrapping_add(frame as u32)).unwrap_or(0) % 4) as u64;
+                    let wait = if gone { most } else { soon };
+                    tells.tell(index, write, Told::Later(frame, wait));
                     continue;
                 }
                 rest(0, || host.texture_slot_here(index));
                 there = Some(mapped);
                 if mapped < len {
-                    if mapped <= rest(0, || host.texture_slot_mapped(index)) {
+                    let prev_mapped = rest(0, || host.texture_slot_mapped(index));
+                    if prev_mapped != 0 && mapped <= prev_mapped {
                         HEAP_TEXTURES_PARTLY[0].fetch_add(1, Ordering::Relaxed);
                         outcome(slot_outcome::NO_MORE);
                         tells.tell(index, write, Told::Later(frame, most));
@@ -3869,6 +3910,25 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
+        // Scarlett `D3D12XBOX_DISPATCH_FLAG_INVALIDATE_VOLATILE_{SCALAR,VECTOR}_L1`
+        // drains/invalidates shader caches after the dispatch (`d3d12_xs.h`).
+        // The BVH builder chains stages this way; host maps that to a UAV
+        // barrier so later CS see prior stores (same idea as Sync GCR).
+        if flags & (INVALIDATE_SCALAR_L1 | INVALIDATE_VECTOR_L1) != 0 {
+            self.synced();
+            // SAFETY: open list; null-resource UAV barrier is the host global drain.
+            unsafe {
+                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                }]);
+            }
+        }
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
@@ -4673,10 +4733,7 @@ impl State {
                 made.push((slot, first * 32));
                 continue;
             }
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
+            let Some(first) = host.dynamic(n).or_else(|| crate::host::wait_for_slots(|| host.dynamic(n))) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -5523,6 +5580,9 @@ fn unsettle_indirect(list: &HostList) {
 /// rehydration stage of the structure builder ran up to 64 times its threads
 /// and stored over the structures after its own (runs light-1 to light-9).
 const THREAD_DIMENSIONS: u32 = 0x20;
+/// `D3D12XBOX_DISPATCH_FLAG_INVALIDATE_VOLATILE_SCALAR_L1` / `_VECTOR_L1`.
+const INVALIDATE_SCALAR_L1: u32 = 0x0000_0400;
+const INVALIDATE_VECTOR_L1: u32 = 0x0000_0800;
 
 /// `VICTORY_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before.
 fn thread_dimensions() -> bool {

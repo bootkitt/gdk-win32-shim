@@ -1,10 +1,19 @@
 # Ray tracing in this fork: what the title does and what has been built
 
-Status, 2026-11-25, midday: **with `VICTORY_BVH_BUILDER=1` rooms get their
-indirect light** (runs light-10, light-11, n19), for some 40 ms more of the
-card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
-default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
-for next to nothing (below).
+Status, 2026-11-28: **this title is not XDXR.** GDK `rt-bvhbuilders.md`
+describes `BuildRaytracingAccelerationStructure*Batched2X` / TAPU / Embree.
+The title never calls those APIs. It loads `XboxBvhBuilder.dll` compute stages
+and walks nodes in its own shaders (emulated `image_bvh*_intersect_ray` here).
+
+**`VICTORY_BVH_BUILDER=1`** is **off by default** (opt in via `-RayTracing` or
+F1). Enabling can hard-hang or power-off the host while the dynamic AS size
+race is open. Rooms get indirect light when the all-or-none host PSO gate is
+up (runs light-10/11, n19 historically: ~40 ms more GPU/frame).
+**`VICTORY_AMBIENT`** stands in while the builder is off or not yet whole
+(`ambient::on` follows `builder_runs`).
+
+With the builder **off**, ~1000 `CS_RaytracingResolve` leave-outs per frame are
+**normal** (no hits to shade; see `pipeline/make.rs`), not a fault drop.
 
 ## What the title does
 
@@ -13,7 +22,7 @@ shadows of its lamps and sun are ray traced. Without them, anything the sun
 does not hit directly is black: interiors, the shadowed side of a face, rooms
 lit only by lamps.
 
-The title does not use a ray-tracing API:
+The title does not use a ray-tracing API (not DXR, not XDXR cmdlist builders):
 
 - Traversal is ordinary compute-shader code: a per-thread stack in shared
   memory, and loads through raw 40-bit addresses of title memory.
@@ -91,9 +100,10 @@ after it was given them as an unordered access view.
 
 | variable | does |
 |---|---|
-| `VICTORY_BVH_BUILDER=1` | the builder's stages run |
+| `VICTORY_BVH_BUILDER=1` | the builder's stages run (off by default; `-RayTracing` / F1) |
+| `DispatchX` `INVALIDATE_VOLATILE_*_L1` | host UAV after that dispatch (builder stage coherency; always on) |
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
-| `VICTORY_BVH_SIZES_WAIT=1` | submissions that ask for structures' sizes are waited for (off: no help, slow) |
+| `VICTORY_BVH_SIZES_WAIT=1` / `=0` | force whole-submission settle on size-ask / off; unset = on when builder is allowed (slot poison + size pull still run) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |
 | `VICTORY_BVH_TRACE=1` | logs what sizes are asked, when they came, and the copies (diagnostics) |
 | `VICTORY_BVH_QUARANTINE=1` | nothing it stores comes back to title memory |
@@ -106,15 +116,18 @@ dispatches, faults and what came.
 
 ## Known gaps
 
-- Dynamic structures overlap each other (8 of 65 good in run light-10, 48 of
-  275 in light-15). Part of the cause, run light-11's trace (`VICTORY_BVH_TRACE=1`): the title asks for a new
-  structure's compacted size, reads it one or two frames later without looking
-  whether it is there, takes memory of that size and has the structure copied
-  into it. Our submissions land up to two frames late; the title read what the
-  slot held before, another structure's size, and the copy wrote over the
-  neighbours. Waiting for a submission that asks (`VICTORY_BVH_SIZES_WAIT=1`)
-  did not mend it and costs some 20 ms a frame (light-15): the title asks in
-  every frame, and what it read was as old as before. Open.
+- Dynamic structures still overlap (8 of 65 good in run light-10, 48 of 275 in
+  light-15; needs retest). Root cause unchanged: the title asks for a compacted
+  size, reads the slot one or two frames later without a fence, allocates, and
+  copies. **Mitigations (builder allowed, `memory.rs`):** the slot is zeroed in
+  title memory when the size-ask is recorded (stale neighbour sizes → 0, not
+  wrong); every size-ask schedules small-buffer GPU writeback; after that list's
+  GPU work, an explicit 8-byte pull lands the size slot; `ValueWait` no longer
+  treats a failed read of a small title buffer as met; unset
+  `VICTORY_BVH_SIZES_WAIT` still waits the whole submission (~20 ms/frame in
+  light-15 when the title asks every frame — partial vs a fence on the slot
+  alone). Open: overlap count, write-combined copies that never copy back, title
+  reading before any landing.
 - What a structure that was written over says of its size sent the builder's
   copy of it through gigabytes of other structures; bounded now
   (`VICTORY_BVH_BOUNDS`). Pages touched that are not there: 2,500 a frame

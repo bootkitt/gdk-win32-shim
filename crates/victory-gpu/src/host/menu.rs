@@ -75,8 +75,21 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 
 /// The first value of each is what the launcher starts with.
 #[rustfmt::skip]
+const CARD: &str = "VICTORY_MENU_CARD";
+const ABOUT_CARD: [&str; 3] = [
+    "AUTO READS VRAM. 8 GB: SERIES S, DLSS PERFORMANCE, FRAME GEN OFF.",
+    "12 GB: SERIES S, DLSS PERFORMANCE, FRAME GEN 2X. 16 GB: SERIES X,",
+    "1080 TO 1440, FRAME GEN 2X. RAY TRACING STAYS OFF. PICK BELOW TO CHOOSE.",
+];
+const ABOUT_MNK: [&str; 3] = [
+    "WASD MOVES. THE MOUSE LOOKS. LEFT MOUSE SHOOTS. THE CURSOR HIDES.",
+    "KEYS LIVE IN bindings.ini UNDER %LOCALAPPDATA%\\victory.",
+    "OFF KEEPS THE OLD KEYBOARD PAD, WITH NO MOUSE LOOK.",
+];
+
 const ITEMS: &[Item] = &[
-    // The launcher's own choices.
+    // The launcher's own choices. AUTO reads the card and sets the lines under it.
+    Item { var: CARD, label: "THIS PC", values: &[("auto", "AUTO (VRAM)"), ("manual", "PICK BELOW")], live: false },
     Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
@@ -88,6 +101,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("1", "ON"), ("0", "OFF")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_MNK", label: "MOUSE AND KEYBOARD", values: &[("1", "ON (MOUSE LOOK)"), ("0", "OFF (KEYS ONLY)")], live: false },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: "VICTORY_MENU_RES", label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
@@ -96,7 +110,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_AMBIENT", label: "LIGHT ESTIMATE", values: &[("0.8", "0.8"), ("1", "1"), ("0.5", "0.5"), ("", "OFF")], live: false },
     Item { var: "VICTORY_AMBIENT_SPECULAR", label: "REFLECTION ESTIMATE", values: ON_UNSET, live: false },
     Item { var: "VICTORY_AMBIENT_AIR", label: "FOG CAP", values: &[("1.5", "1.5"), ("1", "1"), ("2", "2"), ("", "NONE")], live: false },
-    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (SLOW, BROKEN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_BVH_BUILDER", label: "RAY TRACING (CAN CRASH PC)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_WATER_LIGHT", label: "WATER LIGHT", values: &[("", "OFF (NO DARK BLOCKS)"), ("1", "ON (GREEN, DARK BLOCKS)")], live: false },
     Item { var: "VICTORY_LEAVE_OUT", label: "HEAT HAZE AND DECAL DEFRAG", values: &[("02384a60fda6f2d0,731a39171b568298", "LEFT OUT"), ("", "RUN (SLOWER, SMEARS)")], live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_UNSET, live: false },
@@ -117,24 +131,16 @@ fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
 }
 
-/// The first start of a new victory.exe: the seconds it plays before it starts
-/// again by itself (`VICTORY_WARMUP_RESTART`, set by the launcher while the exe
-/// has no mark under `%LOCALAPPDATA%\victory\warmed`). On the RTX 5070, every
-/// new build's first run stayed at a flat 14 fps (Present ~40 ms) for as long as
-/// it ran, and every later run was normal (27-29 fps), even after a first run of
-/// 45 seconds; a copy of an exe already run was fast at once (2026-11-27). Likely
-/// the driver's cache of the program; not ours to fix, so it is run through once.
+/// Optional manual warm restart (`VICTORY_WARMUP_RESTART` seconds). The
+/// launcher no longer sets this; leave unset unless debugging driver-cache FPS.
 pub(crate) fn warmup_seconds() -> Option<u64> {
     get("VICTORY_WARMUP_RESTART").parse().ok().filter(|s| *s > 0)
 }
 
-/// The start's notice lines for the warm-up start ([`warmup_seconds`]).
+/// Notice lines when [`warmup_seconds`] is set by hand.
 pub(crate) fn warmup_notice(seconds: u64) -> Vec<String> {
     vec![
-        "FIRST START OF THIS VERSION: A ONE-TIME WARM-UP".to_owned(),
-        format!("THE GAME RESTARTS BY ITSELF IN ABOUT {seconds} SECONDS"),
-        "THIS HAPPENS ONCE PER NEW VERSION, AND IS NEEDED:".to_owned(),
-        "WITHOUT IT THE FIRST RUN STAYS AT ABOUT 14 FPS".to_owned(),
+        format!("MANUAL WARM-UP: RESTART IN ABOUT {seconds} S"),
         String::new(),
     ]
 }
@@ -382,7 +388,7 @@ impl Menu {
         let total = ITEMS.len() + ACTIONS.len();
         let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
         let mut out = vec![
-            "SETTINGS                       F1 OR ESC CLOSES".to_owned(),
+            "SETTINGS              F1/ESC CLOSE  F11 FULL SCREEN".to_owned(),
             "UP/DOWN PICK  LEFT/RIGHT CHANGE  ENTER DOES IT".to_owned(),
             String::new(),
         ];
@@ -525,6 +531,11 @@ impl Menu {
 
     /// The warm-up start ([`warmup_seconds`]): once its time is up, this exe is
     /// marked as warmed up (`VICTORY_WARMUP_MARK`) and the game starts again.
+    ///
+    /// The clock does not begin on the first empty Present (boot logo / splash):
+    /// GTA takes well over 20 s to reach real loading, and a restart before then
+    /// never warms the driver's program cache. Wait until host pipelines have
+    /// been made (title loading shaders), then count [`warmup_seconds`].
     fn warmup(&mut self) {
         static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
         static DONE: AtomicBool = AtomicBool::new(false);
@@ -532,7 +543,22 @@ impl Menu {
         if DONE.load(Ordering::Relaxed) {
             return;
         }
-        if BEGAN.get_or_init(std::time::Instant::now).elapsed() < Duration::from_secs(seconds) {
+        // Boot Present alone draws almost nothing; wait until the host has
+        // actually run draws (title loading / world), then count the timer.
+        const MIN_DRAWN: u64 = 50_000;
+        let drawn = crate::draw::drawn();
+        if drawn < MIN_DRAWN {
+            return;
+        }
+        let began = BEGAN.get_or_init(|| {
+            tracing::info!(
+                drawn,
+                seconds,
+                "first start warm-up: title is loading; restart timer started"
+            );
+            std::time::Instant::now()
+        });
+        if began.elapsed() < Duration::from_secs(seconds) {
             return;
         }
         DONE.store(true, Ordering::Relaxed);
@@ -543,7 +569,12 @@ impl Menu {
             }
             let _ = std::fs::write(&mark, "this victory.exe was warmed up (its first start, then a restart)\r\n");
         }
-        tracing::info!(seconds, mark = %mark.display(), "first start of this victory.exe: warmed up; the game starts again");
+        tracing::info!(
+            seconds,
+            drawn,
+            mark = %mark.display(),
+            "first start of this victory.exe: warmed up; the game starts again"
+        );
         self.restart(false);
     }
 

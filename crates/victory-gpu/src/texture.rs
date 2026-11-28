@@ -1558,10 +1558,12 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return false;
                 }
-                last.hash = Some(hash);
+                // All-zero: not streamed yet — do not remember a hash, or a
+                // later real fill is skipped while remapping (black faces).
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
+                last.hash = Some(hash);
                 self.detile(read);
                 true
             });
@@ -1586,6 +1588,9 @@ impl Staging {
                 if last.hash == Some(hash) {
                     return size;
                 }
+                if tiled.iter().all(|&b| b == 0) {
+                    return size;
+                }
                 last.hash = Some(hash);
                 found_blind(last);
                 self.detile(tiled);
@@ -1603,6 +1608,9 @@ impl Staging {
         if last.hash == Some(hash) {
             return size;
         }
+        if tiled.iter().all(|&b| b == 0) {
+            return size;
+        }
         last.hash = Some(hash);
         found_blind(last);
         self.detile(tiled);
@@ -1618,17 +1626,44 @@ impl Staging {
     /// next refresh (what was learnt about writes to it is forgotten, so
     /// that it is not passed over as unwritten); one never filled takes the
     /// pages that are there ([`Staging::fill`]). Returns the bytes read.
+    ///
+    /// A single `read_into` can tear BC mid-DirectStorage write (confetti /
+    /// glowing eyes). Accept only when every page is committed and two digests
+    /// match on non-zero bytes; if they match the last hash, keep staging.
+    /// Never first-fill over an already-good hash with partial pages.
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
+        if !committed(self.memory, size) {
+            return if last.hash.is_none() && fill_unlocked() {
+                self.fill(last, size)
+            } else {
+                UNLOCKED[1].fetch_add(1, Relaxed);
+                last.asked = 0;
+                0
+            };
+        }
         let read = with_read(size, |read| {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
+            let first = digest(read);
+            if !crate::host::read_into(self.memory, read) {
+                return false;
             }
+            let second = digest(read);
+            if first != second {
+                return false;
+            }
+            // Unmapped / not-yet-streamed: do not lock a zero hash (eyes and
+            // window panes then stuck on garbage until a rare rematch).
+            if read.iter().all(|&b| b == 0) {
+                return false;
+            }
+            if last.hash == Some(second) {
+                return true;
+            }
+            last.hash = Some(second);
+            self.detile(read);
             true
         });
         if read {
@@ -1691,7 +1726,10 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if got != 0 {
+            // Non-zero page count can still be almost all zeros (unmapped
+            // holes): hashing that stuck cutscene faces black until a rare
+            // full rematch. Only accept a real (non-zero) digests as held.
+            if got != 0 && !read.iter().all(|&b| b == 0) {
                 last.hash = Some(digest(read));
                 self.detile(read);
             }
@@ -2142,12 +2180,19 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         once!(?desc, "texture contents in an XOR mode not uploaded");
         return None;
     }
+    if let Some(reason) = crate::resource::title_texel_upload_block(&desc) {
+        once!(?desc, reason, "texture not uploaded from title memory");
+        return None;
+    }
     let host = host()?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
     let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
+    // Title tiled bytes for every array slice we detile (footprints cover the
+    // whole DepthOrArraySize). `slice_bytes_from` is one chain only — using it
+    // here made `detile` hit TooSmall and left the present white.
     let read = layout.bytes_from(first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first

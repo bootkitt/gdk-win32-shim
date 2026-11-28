@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -266,10 +266,10 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
 /// frame and the next ([`builder_rests`]); it turned the builder off for the
 /// rest of the run at first.
 ///
-/// shortcut: and only with `VICTORY_BVH_BUILDER=1`, until a run has shown
-/// the whole builder and the host side of title memory by address
-/// (`memory.rs`) working on a card; nothing reads the structures before
-/// the programs that walk them translate.
+/// Opt-in via `VICTORY_BVH_BUILDER=1` only (`-RayTracing` / F1). Off by
+/// default: enabling has hard-hung hosts while the dynamic AS size race is
+/// open (`docs/fork-ray-tracing.md`). Nothing useful reads the structures
+/// before the programs that walk them translate.
 #[cfg(windows)]
 struct Builder {
     pipelines: Vec<Arc<make::Pending>>,
@@ -337,30 +337,57 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether `VICTORY_BVH_BUILDER=1` asked for the structure builder (read once).
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_BVH_BUILDER=1: the title's ray-tracing structure builder is allowed (stages run all or none once every builder program has a host pipeline)"
+            );
+        }
+        on
+    })
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-    if b.off == b.pipelines.len() || crate::frame::current() < b.rests {
+    // Empty set: no builder PSO created yet (ambient stand-in stays on).
+    if b.pipelines.is_empty() {
+        return false;
+    }
+    // Bind failure parks stages for this frame and the next (`builder_rests`).
+    if crate::frame::current() < b.rests {
         return false;
     }
     if b.whole {
         return true;
     }
-    let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
+    let mut missing = Vec::new();
+    for p in &b.pipelines {
+        if !make::now(p) {
+            make::want(p);
+            missing.push(make::hashes(p));
+        }
+    }
     if !missing.is_empty() {
-        b.off = b.pipelines.len();
-        tracing::warn!(
-            missing = missing.len(),
-            of = b.pipelines.len(),
-            which = ?missing,
-            "the ray-tracing structure builder stays off: not all of its programs have a host pipeline, and its stages run all or none"
-        );
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            tracing::info!(
+                missing = missing.len(),
+                of = b.pipelines.len(),
+                which = ?missing,
+                "the ray-tracing structure builder waits: host pipelines still compiling (all-or-none)"
+            );
+        }
         return false;
     }
     b.off = 0;
@@ -444,6 +471,18 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// After `Load*` or deserialize: start host compile without waiting for first draw.
+#[cfg(windows)]
+pub(crate) fn promote_host_compile(out: *mut This) {
+    if out.is_null() {
+        return;
+    }
+    let p = unsafe { *out };
+    if !p.is_null() {
+        make::want(&pipeline(p).host);
+    }
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -478,7 +517,7 @@ pub(crate) fn making() -> u64 {
 }
 
 /// Draws and dispatches asked of pipelines left out on purpose since the last
-/// call (ray-tracing passes without the structure builder).
+/// call (builder off, meshlet collect leave-out, etc.).
 #[cfg(windows)]
 pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
@@ -626,9 +665,20 @@ fn hand_out(
     #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
-        let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
-        b.pipelines.push(host.clone());
-        b.whole = false;
+        // Clear a prior permanent-off latch so a later-created stage can
+        // reopen the all-or-none gate (title creates ~53 builder PSOs over time).
+        let allowed = builder_allowed();
+        {
+            let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+            b.pipelines.push(host.clone());
+            b.whole = false;
+            b.off = 0;
+        }
+        // With the builder allowed, compile each stage as soon as the title
+        // creates it so the first builder dispatch does not stall on all 50+.
+        if allowed {
+            make::want(&host);
+        }
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
@@ -700,6 +750,94 @@ pub(crate) extern "system" fn create_compute_x(
     create_compute(this, desc, iid, out)
 }
 
+/// Device method 0x1e0 (`CreateGraphicsPipelineStateX`): base graphics
+/// description plus Xbox extended descs. Extensions are console-only.
+pub(crate) extern "system" fn create_graphics_x(
+    this: This,
+    desc: *const GraphicsHead,
+    _extensions: u32,
+    _extended: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    create_graphics(this, desc, iid, out)
+}
+
+/// `D3D12XBOX_DERIVED_GRAPHICS_STATE_DESC` array stride (Type + BlendDesc union).
+const DERIVED_GRAPHICS_STRIDE: usize = 332;
+
+/// Device method 0x1b8 (`CreateDerivedGraphicsPipelineStateX`): clone the
+/// source PSO's shaders and patch blend / rasterizer / depth / sample mask.
+pub(crate) extern "system" fn create_derived_graphics(
+    _: This,
+    src: This,
+    num: u32,
+    descs: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if src.is_null() || (num > 0 && descs.is_null()) {
+        return E_INVALIDARG;
+    }
+    let src = pipeline(src);
+    let shaders = src.shaders.clone();
+    // `CreateGraphics*` stores no `GraphicsState` (None): inventing
+    // `Default` here forced an empty input layout onto vertex PSOs and
+    // exploded character heads/faces while mesh/environment draws looked fine.
+    // Only patch when the source already carried host graphics (stream path).
+    #[cfg(windows)]
+    let graphics = match src.host.graphics.as_deref().cloned() {
+        Some(mut g) => {
+            for i in 0..num as usize {
+                // SAFETY: `num` title descs of DERIVED_GRAPHICS_STRIDE each.
+                let at = unsafe { descs.add(i * DERIVED_GRAPHICS_STRIDE) };
+                // SAFETY: Type is the first DWORD; union payload at +4.
+                let kind = unsafe { at.cast::<u32>().read_unaligned() };
+                unsafe { g.apply_derived(kind, at.add(4)) };
+            }
+            Some(Box::new(g))
+        }
+        None => None,
+    };
+    hand_out(
+        shaders,
+        #[cfg(windows)]
+        graphics,
+        iid,
+        out,
+    )
+}
+
+/// Device method 0x1f8 (`CreateDerivedComputePipelineStateX`): clone the
+/// source compute PSO; Xbox shader-limit patches are ignored on the host.
+pub(crate) extern "system" fn create_derived_compute(
+    _: This,
+    src: This,
+    _num: u32,
+    _descs: *const u8,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if src.is_null() {
+        return E_INVALIDARG;
+    }
+    hand_out(
+        pipeline(src).shaders.clone(),
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
+/// List method `PrefetchPipelineStateX`: promote host compile for `pipeline`.
+pub(crate) fn prefetch(this: This) {
+    #[cfg(windows)]
+    if !this.is_null() {
+        make::prefetch(&pipeline(this).host);
+    }
+}
+
 /// A pipeline described as a stream: its size and the subobjects, each a
 /// type then its data, padded to 8 bytes.
 #[repr(C)]
@@ -709,8 +847,8 @@ pub(crate) struct StreamDesc {
 }
 
 /// A subobject type's size (type included), and the stage it is if it is a
-/// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25); its own types from 25 on are not sized yet.
+/// shader. Scarlett `d3d12_xs.h`: AS=23, MS=24, Xbox options 25–29, then
+/// DEPTH_STENCIL2/RASTERIZER1/RASTERIZER2 at 100–102 (PC keeps AS/MS at 24/25).
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     let stage = |name| Some((24, Some(name)));
     match kind {
@@ -731,6 +869,14 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         17 => Some((16, None)),
         21 => Some((64, None)),
         22 => Some((32, None)),
+        // D3D12XBOX_* stream chunks (alignas(void*) over the option structs).
+        25 => Some((40, None)), // PIXEL_SHADER_OPTIONS
+        26 => Some((32, None)), // DEPTH_STENCIL_OPTIONS
+        27 => Some((64, None)), // GRAPHICS_SHADER_LIMITS
+        28 => Some((16, None)), // TESSELLATION_PARAMETERS
+        29 => Some((32, None)), // COMPUTE_SHADER_LIMITS
+        100 => Some((64, None)), // DEPTH_STENCIL2
+        101 | 102 => Some((48, None)), // RASTERIZER1 / RASTERIZER2
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
         _ => None,
     }
@@ -765,9 +911,11 @@ fn wrapped_stream(desc: *const u8) -> Option<StreamDesc> {
     })
 }
 
-/// Device methods 0x1c8 and 0x218: like [`create_stream`], through the
-/// wrapper layout above. On failure, returns `E_NOTIMPL` so the title goes
-/// without the pipeline, as with the old stub.
+/// Device methods 0x1c8 / 0x218 (`Deserialize*PipelineStateX` in
+/// `d3d12_xs.h`): GTA packs a stream behind the wrapper layout above.
+/// On failure, returns `E_NOTIMPL` so the title goes without the pipeline.
+/// Console blobs skip driver compile (`graphics-pso-overview`); the host
+/// still translates, so promote compile at load like a prefetch hit.
 pub(crate) extern "system" fn create_wrapped_stream(
     _: This,
     desc: *const u8,
@@ -777,7 +925,12 @@ pub(crate) extern "system" fn create_wrapped_stream(
     let Some(stream_desc) = wrapped_stream(desc) else {
         return E_NOTIMPL;
     };
-    create_stream(std::ptr::null(), &stream_desc, iid, out)
+    let hr = create_stream(std::ptr::null(), &stream_desc, iid, out);
+    #[cfg(windows)]
+    if hr == S_OK {
+        promote_host_compile(out);
+    }
+    hr
 }
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
@@ -852,6 +1005,8 @@ static FUNCTIONS: Table<24> = {
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
+#[cfg(windows)]
+pub(crate) mod guest_library;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
@@ -953,6 +1108,79 @@ mod tests {
     /// signature, five shader slots (the first a mesh shader), blend, sample
     /// mask, rasterizer, depth-stencil 1, sample description, input layout,
     /// topology, render target and depth formats: 0x2b0 bytes.
+    #[test]
+    fn scarlett_xbox_subobjects_are_sized() {
+        assert_eq!(subobject(23).unwrap().1, Some("amplification"));
+        assert_eq!(subobject(24).unwrap().1, Some("mesh"));
+        assert_eq!(subobject(25).map(|(n, _)| n), Some(40));
+        assert_eq!(subobject(26).map(|(n, _)| n), Some(32));
+        assert_eq!(subobject(27).map(|(n, _)| n), Some(64));
+        assert_eq!(subobject(28).map(|(n, _)| n), Some(16));
+        assert_eq!(subobject(29).map(|(n, _)| n), Some(32));
+        assert_eq!(subobject(100).map(|(n, _)| n), Some(64));
+        assert_eq!(subobject(101).map(|(n, _)| n), Some(48));
+        assert_eq!(subobject(102).map(|(n, _)| n), Some(48));
+    }
+
+    #[test]
+    fn derived_graphics_keeps_source_shaders() {
+        let (vs, ps) = ([1u8, 2, 3], [4u8; 5]);
+        let none = || Bytecode {
+            code: std::ptr::null(),
+            size: 0,
+        };
+        let desc = GraphicsHead {
+            root: std::ptr::null(),
+            stages: [
+                Bytecode {
+                    code: vs.as_ptr(),
+                    size: vs.len(),
+                },
+                Bytecode {
+                    code: ps.as_ptr(),
+                    size: ps.len(),
+                },
+                none(),
+                none(),
+                none(),
+            ],
+        };
+        let mut src = std::ptr::null();
+        assert_eq!(
+            create_graphics(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut src),
+            S_OK
+        );
+        // SAMPLE_MASK patch only (type 3, value 0x0f).
+        let mut patch = vec![0u8; DERIVED_GRAPHICS_STRIDE];
+        patch[..4].copy_from_slice(&3u32.to_le_bytes());
+        patch[4..8].copy_from_slice(&0x0fu32.to_le_bytes());
+        let mut out = std::ptr::null();
+        assert_eq!(
+            create_derived_graphics(
+                std::ptr::null(),
+                src,
+                1,
+                patch.as_ptr(),
+                &PIPELINE_IIDS[0],
+                &mut out
+            ),
+            S_OK
+        );
+        assert_eq!(
+            shaders(out),
+            [("vertex", vs.to_vec()), ("pixel", ps.to_vec())]
+        );
+        assert!(Arc::ptr_eq(
+            &pipeline(src).shaders[0],
+            &pipeline(out).shaders[0]
+        ));
+        // create_graphics leaves graphics unset; derived must not invent a
+        // Default layout (that broke skinned meshes). Patches apply only when
+        // the source already carried host graphics.
+        #[cfg(windows)]
+        assert!(pipeline(out).host.graphics.is_none());
+    }
+
     #[test]
     fn streams_yield_their_shaders() {
         let (ms, ps) = ([9u8; 7], [4u8; 5]);
