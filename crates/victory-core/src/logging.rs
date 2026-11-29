@@ -7,6 +7,12 @@
 //!
 //! `VICTORY_LOG_FILE=<path>`: every line is added to that file too, without
 //! colours (`victory play` names one for each start).
+//!
+//! `VICTORY_LOG_IMPORTANT=<path>`: warnings and errors alone, each kind at
+//! most once a minute, with a summary file beside it ([`important`]); by
+//! default beside `VICTORY_LOG_FILE` when that is set.
+
+mod important;
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -62,5 +68,6 @@ pub fn init(default_level: &str) {
                 .with_writer(std::io::stderr),
         )
         .with(file)
+        .with(important::path().and_then(|path| important::Important::open(&path)))
         .try_init();
 }

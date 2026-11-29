@@ -89,7 +89,7 @@ if ($NoFrameGenReady) { $opts.NoFrameGenReady = $true }
 
 Write-Host "Live faults: console + $faultLog"
 Write-Host '  (only WARN / dropped / pipeline refuse; rolling copy: .temp\live-faults.log)'
-Write-Host '  Tip: keep Frame Gen off first if the PC hard-cuts power (PLAY_FRAMEGEN.cmd 2).'
+Write-Host '  Tip: keep Frame Gen off first if the PC hard-cuts power (OYNA.cmd mode 2).'
 Write-Host ''
 
 # play-foxhound tees stderr WARN lines; Stop would kill the run on the first warn.

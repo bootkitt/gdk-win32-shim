@@ -159,8 +159,10 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     if critical {
         bytes.min(16 << 20)
     } else if pressure || (limited && staging >= GIB) {
-        // Pressured but not critical: keep draining texture backlogs without
-        // the 16 MiB emergency cap (critical_commit).
+        // Pressured but not critical: keep the 96 MiB cap. Raising it to
+        // 192 MiB filled staging faster than the card could take it (12 GB
+        // of re-uploads in one run) and pushed the submitting thread over
+        // 30 ms a frame. The 16 MiB emergency cap stays for a critical commit.
         bytes.min(96 << 20)
     } else {
         bytes

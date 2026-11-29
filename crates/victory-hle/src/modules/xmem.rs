@@ -2740,9 +2740,14 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    // PagefileUsage is our whole process commit (shim + title + DLLs: ~27 GB).
+    // The title expects only its own heaps and mapped pages. Use WorkingSetSize
+    // (the pages the OS is actively keeping resident) which is a closer proxy
+    // to what a retail console kernel would count as title memory in use.
+    let title_used = counters.WorkingSetSize;
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };

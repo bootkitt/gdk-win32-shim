@@ -279,6 +279,16 @@ extern "system" fn check_feature_support(
         FEATURE_LEVELS => size_of::<FeatureLevels>(),
         FORMAT_SUPPORT => 12,
         MULTISAMPLE => 16,
+        // D3D12_FEATURE_D3D12_OPTIONS1: wave lanes, Int64, expanded compute.
+        12 => 20,
+        // D3D12_FEATURE_D3D12_OPTIONS5: render passes, raytracing tier.
+        21 => 12,
+        // D3D12_FEATURE_D3D12_OPTIONS6: VRS tier, tile size.
+        23 => 16,
+        // D3D12_FEATURE_D3D12_OPTIONS7: mesh shaders, sampler feedback.
+        24 => 8,
+        // D3D12_FEATURE_D3D12_OPTIONS8: unaligned block textures.
+        25 => 4,
         _ => {
             tracing::warn!(feature, size, "device feature query not implemented");
             return E_NOTIMPL;
@@ -318,6 +328,39 @@ extern "system" fn check_feature_support(
             // Format, sample count, flags in; one quality level out for the
             // counts the hardware has.
             q[3] = u32::from(matches!(q[1], 1 | 2 | 4 | 8));
+            S_OK
+        }
+        // OPTIONS1: WaveLaneCountMin=32, WaveLaneCountMax=64, TotalLaneCount=16384,
+        //           ExpandedComputeResourceStates=1, Int64ShaderOps=1 (Xbox Series / RDNA 2).
+        12 => {
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<[u32; 5]>().write_unaligned([32, 64, 16384, 1, 1]) };
+            S_OK
+        }
+        // OPTIONS5: SRVOnlyTiledResourceTier3=0, RenderPassesTier=2, RaytracingTier=11 (1.1).
+        21 => {
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<[u32; 3]>().write_unaligned([0, 2, 11]) };
+            S_OK
+        }
+        // OPTIONS6: AdditionalShadingRatesSupported=1, PerPrimitiveShadingRateSupportedWithViewportIndexing=1,
+        //           ShadingRateImageTileSize=8, BackgroundProcessingSupported=0.
+        23 => {
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<[u32; 4]>().write_unaligned([1, 1, 8, 0]) };
+            S_OK
+        }
+        // OPTIONS7: MeshShaderTier=1 (D3D12_MESH_SHADER_TIER_1),
+        //           SamplerFeedbackTier=90 (D3D12_SAMPLER_FEEDBACK_TIER_0_9).
+        24 => {
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<[u32; 2]>().write_unaligned([1, 90]) };
+            S_OK
+        }
+        // OPTIONS8: UnalignedBlockTexturesSupported=1.
+        25 => {
+            // SAFETY: checked size and non-null.
+            unsafe { data.cast::<u32>().write_unaligned(1) };
             S_OK
         }
         _ => feature_levels(data),
@@ -478,8 +521,8 @@ static FUNCTIONS: Table<160> = {
     f[86] = pipeline::create_stream as *const (); // 0x2b0
     f[108] = resource::allocation_info2 as *const (); // 0x360
     f[127] = resource::create_committed3 as *const (); // 0x3f8
-    f[130] = resource::create_placed_x1 as *const (); // 0x410 CreatePlacedResourceX1
-    f[133] = resource::create_at_address as *const (); // 0x428
+    f[130] = descriptor::create_sampler2 as *const (); // 0x410 CreateSampler2 (ID3D12Device11)
+    f[133] = resource::create_placed_x1 as *const (); // 0x428 CreatePlacedResourceX1 (ID3D12Device11)
     Table(f)
 };
 

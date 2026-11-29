@@ -171,6 +171,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
         0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
         0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
+        0 if desc.alignment >= 64 << 10 => Swizzle::SW_64KB_D,
         0 => Swizzle::SW_4KB_S,
         1 => Swizzle::LINEAR,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
@@ -250,9 +251,21 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
 /// (and its typeless views) has no PC format: the 24-bit ones stand in.
 pub(crate) fn pc_format(format: u32) -> u32 {
     match format {
+        // Xbox-only depth/stencil split-plane formats → PC depth/stencil formats.
         118 => 45,
         119 => 46,
         120 => 47,
+        // Xbox-only colour formats not present on PC:
+        //   189 = R10G10B10_SNORM_A2_UNORM (10-bit signed colour) → R10G10B10A2_UNORM (25)
+        //       10-bit layout preserved; sign lost (SNORM→UNORM) but no crash.
+        //   190 = R4G4_UNORM (two 4-bit channels, 1 byte/texel) → R8_UNORM (61)
+        //       shortcut: G channel is lost; acceptable until a title shows it matters.
+        //   191 = 24/8 packed colour (R8G8B8A8 semantics) → R8G8B8A8_TYPELESS (28)
+        //       TYPELESS lets SRV views reinterpret as UNORM/UINT as the shader needs.
+        // Host textures are created in the stand-in format so drivers do not reject them.
+        189 => 25,
+        190 => 61,
+        191 => 28,
         other => other,
     }
 }
@@ -1996,7 +2009,7 @@ pub(crate) fn targets_room_kept() -> u64 {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(20_000)
+            .unwrap_or(5_000)
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
@@ -2028,11 +2041,12 @@ fn targets_seen(last: u64, since: u64, targets: u64, now: u64) -> (u64, u64) {
 }
 
 /// What [`targets_room_kept`] keeps of `most`: what the targets do not
-/// hold yet, or nothing once they hold half of it or more and have not
+/// hold yet, or nothing once they hold a third of it or more (covering
+/// both Series S ~1.1 GB and Series X ~2.4 GB target sets) and have not
 /// grown for `settle` ms (`still_ms`; `settle` 0: always kept).
 #[cfg(any(windows, test))]
 fn targets_kept(most: u64, targets: u64, still_ms: u64, settle: u64) -> u64 {
-    if settle > 0 && targets >= most / 2 && still_ms >= settle {
+    if settle > 0 && targets >= most / 3 && still_ms >= settle {
         0
     } else {
         most.saturating_sub(targets)

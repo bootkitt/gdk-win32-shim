@@ -77,7 +77,7 @@ const SETTINGS: &[(&str, &str)] = &[
     // Textures
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
-    ("VICTORY_TEXTURE_NO_WAIT", "1"),
+    ("VICTORY_TEXTURE_NO_WAIT", "0"),
     ("VICTORY_TEXTURE_CATCHUP", "0"),
     ("VICTORY_TEXTURE_STAGE_MS", "16"),
     ("VICTORY_LEVELS_ON_DEMAND", "0"),
@@ -891,6 +891,9 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     std::fs::write(&log, format!("# console={console} build=release switches: {}\n{mods_line}", line.join(" ")))
         .with_context(|| format!("writing {}", log.display()))?;
     println!("Log: {}", log.display());
+    // (`victory_core::logging` puts warnings and errors alone beside it.)
+    let stem = log.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    println!("Short log: {}", log.with_file_name(format!("{stem}-onemli.log")).display());
     s.insert("VICTORY_LOG_FILE".to_owned(), log.to_string_lossy().into_owned());
 
     let leftover: Vec<String> = std::env::vars_os()

@@ -189,6 +189,18 @@ extern "system" fn gpu_address(this: This) -> u64 {
     (&raw const fence(this).value) as u64
 }
 
+/// Signals a fence from outside the crate (e.g. DStorage worker threads).
+/// `fence_ptr` is a raw `*const Fence` / `This` obtained from the title's
+/// `EnqueueSignal` call. Does nothing on non-Windows builds.
+pub fn signal_fence(fence_ptr: *mut c_void, value: u64) {
+    if fence_ptr.is_null() {
+        return;
+    }
+    set(fence_ptr.cast(), value);
+    #[cfg(windows)]
+    crate::queue::release_held(false);
+}
+
 /// IUnknown 3, object 4, device child 1, fence 3, fence 1 (2, a console
 /// one among them).
 static FUNCTIONS: Table<24> = {

@@ -1881,6 +1881,24 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    /// `RSSetShadingRateX(settings)`: the Xbox settings is `Type` (u32) followed
+    /// by a bitfield union (u32): Vertex[0..3], Primitive[3..6], HTile[6..9],
+    /// SampleIter[9..12], Expose[12], CMask[13], RateX[14..16], RateY[16..18].
+    /// Translate to PC's `RSSetShadingRate(rate, [pixel, vertex])`, where rate
+    /// packs the 2-bit X in [0..2] and Y in [2..4].
+    pub(super) extern "system" fn shading_rate(this: This, settings: *const u8) {
+        // SAFETY: the title passes a D3D12XBOX_SHADING_RATE_SETTINGS (8 bytes).
+        let Some(words) = (unsafe { settings.as_ref() }).map(|_| unsafe {
+            std::slice::from_raw_parts(settings.cast::<u32>(), 2)
+        }) else {
+            return;
+        };
+        let comb = words[1];
+        let rate = ((comb >> 14) & 3) | (((comb >> 16) & 3) << 2);
+        let vertex = comb & 7;
+        let pixel = (comb >> 3) & 7;
+        with_state(this, |list, s| s.set_shading_rate(list, rate, pixel, vertex));
+    }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_binding(this, |s| s.set_heaps(items(heaps, count)));
     }
@@ -2045,6 +2063,7 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as shading_rate;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2558,8 +2577,10 @@ extern "system" fn barrier_x(
 ) {
     let _ = barrier(this, count, barriers);
     if !actions.is_null() {
-        // SAFETY: title-sized summary; zero = no console-side actions reported.
-        unsafe { actions.write_bytes(0, 32) };
+        // SAFETY: title-sized summary (D3D12XBOX_RESOURCE_BARRIER_SUMMARY_ACTIONS:
+        // two D3D12XBOX_SYNC_PARAMS at 24 bytes each, plus a UINT32 Supplemental
+        // and 4 bytes of padding = 56 bytes total); zero = no console-side actions.
+        unsafe { actions.write_bytes(0, 56) };
     }
 }
 
@@ -2688,7 +2709,7 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 shading rate
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// XDXR `BuildRaytracingAccelerationStructureBatched2X`: this title builds
@@ -2757,8 +2778,21 @@ const fn newer_slot(slot: usize) -> usize {
 /// called from the title's state flush with its result unused.
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
+/// `OMSetSampleMaskX`: `(quad_sample_mask: u64)` — overrides the PSO's
+/// sample mask per-pixel in a 2×2 quad. Called from the title's state
+/// flush on the newer list layout (slot 0x470).
+///
+/// Host D3D12 has no per-pixel sample mask override separate from the PSO.
+/// Log non-trivial masks for diagnostics; a future fix can re-bind the PSO
+/// with the low 16 bits (pixel 0's mask) patched in if titles show artefacts.
+extern "system" fn set_quad_sample_mask(_this: This, quad_mask: u64) {
+    if quad_mask & 0xffff != 0xffff {
+        tracing::debug!(quad_mask, "OMSetSampleMaskX: non-trivial quad mask (host has no per-pixel override)");
+    }
+}
+
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, set_quad_sample_mask as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];

@@ -1759,6 +1759,16 @@ impl Staging {
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
             let held = self.held_levels(judged);
+            // GDK textures are one contiguous region: a level whose bytes are
+            // not fully inside this texture's span is not safe to detile (it
+            // may be another texture's memory). Taking all levels when none
+            // was judged held produced rainbow blocks on sleeves/windows and
+            // 12 GB of repeated uploads. Keep the staged bytes untouched in
+            // that case; the previous host copy is better than foreign texels.
+            if held == 0 {
+                self.detiled.store(0, Relaxed);
+                return;
+            }
             self.detiled.store(held, Relaxed);
             held
         } else {

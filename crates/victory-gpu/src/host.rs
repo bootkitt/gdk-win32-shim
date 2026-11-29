@@ -156,9 +156,9 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
 
 /// [`vram_keep`] around the texture queue's line `line` (`crate::resource::room_line`)
 /// instead of 90 % of the budget: none go while `used` is 2 % of the budget
-/// under it or more, those idle 5 s go down to 5 % under it while it is
-/// under 5 % over it, those idle 1.5 s above that. (At a line of 90 %: 88,
-/// 85 and 95 %, as [`vram_keep`] was.)
+/// under it or more, those idle 5 s go down to 5 % under it while `used` is
+/// below `line`, and those idle 1.5 s go once `used` reaches `line` (so the
+/// stalled texture queue does not wait 5 s for unreferenced copies to be freed).
 pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 5_000;
@@ -170,7 +170,7 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
     let aim = line.saturating_sub(5 * step);
     if used < line.saturating_sub(2 * step) {
         (KEPT_MS, u64::MAX)
-    } else if used < line + 5 * step {
+    } else if used < line {
         (IDLE_MS, used.saturating_sub(aim))
     } else {
         (SHORT_MS, used.saturating_sub(aim))
@@ -8061,6 +8061,7 @@ fn submit_split_line(frames: f64) {
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
+    crate::watch::refresh_parts_line(frames);
     if all + after <= 0.0 {
         return;
     }
@@ -8652,34 +8653,39 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
-        const FEW: usize = 256;
-        let mut spans = spans;
-        let many = spans.len() > FEW;
-        if !many {
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
-        }
+        // The write-watch must be asked before `nothing_new` can say that
+        // nothing changed (watch.rs:753-775). Keep that on the submitting
+        // thread: it is one asking for the close spans, not one per copy.
+        // The cull itself goes to the workers in 96-span chunks: one atomic
+        // take per chunk, not 5,300 per frame, and the submitting thread
+        // never scans the spans itself. D3D12 command lists stay on the
+        // submitting thread; the workers only read published bits and copy
+        // title bytes into our own shadows.
+        const CHUNK: usize = 96;
+        let light = crate::watch::light();
         let ahead = spans.len() > 1;
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+        let total = due.len() + spans.len();
+        crate::shadow::wide_each(total.div_ceil(CHUNK), move |chunk| {
+            let from = chunk * CHUNK;
+            let to = (from + CHUNK).min(total);
+            for i in from..to {
+                // The textures first: they are the longer pieces.
+                let Some(i) = i.checked_sub(due.len()) else {
+                    due[i].refresh();
+                    continue;
+                };
+                let (shadow, from, to) = &spans[i];
+                if light && shadow.nothing_new(*from, *to - *from) {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                FLUSHES[3].fetch_add(1, Ordering::Relaxed);
+                Self::update(shadow, *from, *to);
             }
-            Self::update(shadow, *from, *to);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -8793,21 +8799,12 @@ impl Batch {
     }
 
     fn flush_all(&mut self) {
-        // Most of a flush's copies are as they were: they are told so here,
-        // from what the submission's asking found, before anything is asked
-        // and any thread woken. (Thousands of them, the heap's buffer views
-        // once a frame: on the threads, below.)
-        const FEW: usize = 256;
-        let light = crate::watch::light();
-        if light && self.refreshes.len() <= FEW {
-            let started = std::time::Instant::now();
-            let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-            FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
-        }
         // One write-watch asking for the copies that lie close together,
-        // not one per copy.
+        // not one per copy. It runs before `nothing_new`: the bits the cull
+        // reads are published by it. The cull then runs in 96-span chunks
+        // on the workers, so the submitting thread never scans thousands
+        // of copies and the pool takes one job per chunk, not per copy.
+        let light = crate::watch::light();
         let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
@@ -8826,17 +8823,20 @@ impl Batch {
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
-            FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                const CHUNK: usize = 96;
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                crate::shadow::wide_each(refreshes.len().div_ceil(CHUNK), move |chunk| {
+                    let from = chunk * CHUNK;
+                    let to = (from + CHUNK).min(refreshes.len());
+                    for (shadow, from, to) in &refreshes[from..to] {
+                        if shadow.nothing_new(*from, *to - *from) {
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        FLUSHES[3].fetch_add(1, Ordering::Relaxed);
+                        Self::update(shadow, *from, *to);
                     }
-                    Self::update(shadow, *from, *to);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -8849,11 +8849,14 @@ impl Batch {
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
             PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
         } else {
+            // Below the wide threshold the submitting thread does the few
+            // copies itself; no pool and no batch needed.
             for (shadow, from, to) in self.refreshes.drain(..) {
                 if light && shadow.nothing_new(from, to - from) {
                     FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
+                FLUSHES[3].fetch_add(1, Ordering::Relaxed);
                 Self::update(&shadow, from, to);
             }
         }
@@ -9072,28 +9075,33 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
     if let Some(soft) = crate::watch::soft() {
-        let mut done = 0;
-        while done < len {
-            let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
-            let (mut from_pages, mut n) = (soft.read)(at as usize, to, len - done);
-            if !from_pages && n != 0 && !read_plain(at, to, n) {
-                // (Mapped so between the question and the read: once more.)
-                (from_pages, n) = (soft.read)(at as usize, to, len - done);
-                if !from_pages {
-                    return false;
-                }
-            }
-            if n == 0 {
-                return false;
-            }
-            done += n;
-        }
-        return true;
+        return crate::watch::timed(crate::watch::refresh_part::SOFT_READ, || read_soft(soft, src, dst, len));
     }
     // (The kernel's read does not fault into the handler that makes lazily
     // mapped title memory real.)
-    crate::watch::materialize(src as usize, len);
+    crate::watch::timed(crate::watch::refresh_part::MATERIALIZE, || crate::watch::materialize(src as usize, len));
     read_plain(src, dst, len)
+}
+
+/// [`read`] with views the runtime keeps in its books alone.
+fn read_soft(soft: &crate::watch::SoftViews, src: *const u8, dst: *mut u8, len: usize) -> bool {
+    let mut done = 0;
+    while done < len {
+        let (at, to) = (src.wrapping_add(done), dst.wrapping_add(done));
+        let (mut from_pages, mut n) = (soft.read)(at as usize, to, len - done);
+        if !from_pages && n != 0 && !read_plain(at, to, n) {
+            // (Mapped so between the question and the read: once more.)
+            (from_pages, n) = (soft.read)(at as usize, to, len - done);
+            if !from_pages {
+                return false;
+            }
+        }
+        if n == 0 {
+            return false;
+        }
+        done += n;
+    }
+    true
 }
 
 /// [`read`] of memory the host has mapped, or has not.
@@ -11620,9 +11628,10 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         use super::vram_keep;
         let gib = 1 << 30;
         assert_eq!(vram_keep(100 * gib, 87 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down to 85 %.
+        // Approaching the line: 5 s idle sweep. At/past it: 1.5 s, enough to come down to 85 %.
+        assert_eq!(vram_keep(100 * gib, 89 * gib), (5_000, 4 * gib));
         let (ms, bytes) = vram_keep(100 * gib, 90 * gib);
-        assert_eq!((ms, bytes), (5_000, 5 * gib));
+        assert_eq!((ms, bytes), (1_500, 5 * gib));
         assert_eq!(vram_keep(100 * gib, 120 * gib), (1_500, 35 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
         // Around a line of 93 % instead: kept under 91 %, down to 88 %.

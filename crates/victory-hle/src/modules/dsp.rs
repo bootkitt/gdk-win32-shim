@@ -81,11 +81,17 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    /// XDspProcessType: 1=Convolution, 2=ForwardFFT, 3=InverseFFT.
+    kind: u32,
     frames: u32,
     channels: u32,
+    /// Whether FFT output / IFFT input uses polar (magnitude+phase) format.
+    polar: bool,
     status: Box<Status>,
-    /// Set for a stream whose convolution is computed.
+    /// Convolver for the first (or only) channel.
     convolver: Option<convolve::Convolver>,
+    /// Convolver for the second channel of a stereo stream.
+    convolver_r: Option<convolve::Convolver>,
 }
 
 /// One block of work.
@@ -173,11 +179,23 @@ pub extern "system" fn XDspActivate(
     }
     let (kind, options, frames, channels) = (desc.kind, desc.options, desc.frames, desc.channels);
     let (ir, ir_floats) = (desc.ir, desc.ir_floats);
-    let convolver = if convolve_on() && kind == CONVOLUTION && channels == 1 && frames == 0x400 && !ir.is_null() {
+    // Build convolver(s) for mono or stereo convolution streams of 512 or 1024 frames.
+    // Stereo IR layout: left channel's windows followed by right channel's windows,
+    // each half ir_floats/2 floats (the hardware stores them interleaved by channel).
+    let (convolver, convolver_r) = if convolve_on() && kind == CONVOLUTION && !ir.is_null() && matches!(frames, 0x200 | 0x400) {
         // SAFETY: the title's description says the impulse response holds this many floats.
-        convolve::Convolver::new(unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) })
+        let ir_slice = unsafe { std::slice::from_raw_parts(ir, ir_floats as usize) };
+        if channels == 2 {
+            // Stereo: IR is two equal halves, left then right.
+            let half = ir_slice.len() / 2;
+            let left = convolve::Convolver::new(&ir_slice[..half]);
+            let right = convolve::Convolver::new(&ir_slice[half..]);
+            (left, right)
+        } else {
+            (convolve::Convolver::new(ir_slice), None)
+        }
     } else {
-        None
+        (None, None)
     };
     tracing::debug!(
         kind,
@@ -199,8 +217,11 @@ pub extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
+        kind: desc.kind,
         frames: desc.frames,
         channels: desc.channels,
+        // XDspActivationOptions::EnablePolarFormat = bit 0.
+        polar: desc.options & 1 != 0,
         status: Box::new(Status {
             submitted: 0,
             completed: 0,
@@ -208,6 +229,7 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         }),
         convolver,
+        convolver_r,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -241,15 +263,73 @@ pub extern "system" fn XDspSubmitCommand(
     }
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
-    let samples = (stream.frames * stream.channels) as usize;
-    if !command.output.is_null() && !command.input.is_null() && let Some(convolver) = stream.convolver.as_mut() {
-        // SAFETY: the title's input and output buffers each hold one block of the stream.
+    let frames = stream.frames as usize;
+    let channels = stream.channels as usize;
+    let samples = frames * channels;
+    const FFT_KIND: u32 = 2;
+    const IFFT_KIND: u32 = 3;
+    if !command.output.is_null() && !command.input.is_null() {
+        // SAFETY: the title's input and output buffers each hold `samples` floats.
         let (input, output) = unsafe {
-            (std::slice::from_raw_parts(command.input, samples), std::slice::from_raw_parts_mut(command.output, samples))
+            (std::slice::from_raw_parts(command.input, samples),
+             std::slice::from_raw_parts_mut(command.output, samples))
         };
-        convolver.process(input, output, command.gains[0] * gain());
+        if stream.convolver.is_some() {
+            let g = command.gains[0] * gain();
+            if channels == 2 {
+                // Interleaved stereo: de-interleave, convolve each channel, re-interleave.
+                let mut left_in  = Vec::with_capacity(frames);
+                let mut right_in = Vec::with_capacity(frames);
+                for i in 0..frames {
+                    left_in.push(input[2 * i]);
+                    right_in.push(input[2 * i + 1]);
+                }
+                let mut left_out  = vec![0f32; frames];
+                let mut right_out = vec![0f32; frames];
+                if let Some(c) = stream.convolver.as_mut() {
+                    c.process(&left_in, &mut left_out, g);
+                }
+                if let Some(c) = stream.convolver_r.as_mut() {
+                    c.process(&right_in, &mut right_out, g);
+                }
+                for i in 0..frames {
+                    output[2 * i]     = left_out[i];
+                    output[2 * i + 1] = right_out[i];
+                }
+            } else if let Some(c) = stream.convolver.as_mut() {
+                c.process(input, output, g);
+            }
+        } else if matches!(stream.kind, FFT_KIND | IFFT_KIND) {
+            // FFT/IFFT: per GDK docs, FFT output is `frames` complex pairs
+            // (frames * 2 floats) and IFFT input is `frames` complex pairs.
+            // The generic `input`/`output` slices above assume `samples` floats
+            // (mono real), so re-slice with the right lengths here.
+            let inverse = stream.kind == IFFT_KIND;
+            let complex = frames * 2;
+            let (in_len, out_len) = if inverse {
+                (complex, frames)
+            } else {
+                (frames, complex)
+            };
+            // SAFETY: the title's buffers hold the block's real/complex floats.
+            let fft_in = unsafe { std::slice::from_raw_parts(command.input, in_len) };
+            let fft_out = unsafe { std::slice::from_raw_parts_mut(command.output, out_len) };
+            if inverse && stream.polar {
+                let mut tmp = fft_in.to_vec();
+                convolve::polar_to_cartesian(&mut tmp);
+                convolve::fft_block(&tmp, fft_out, true);
+            } else {
+                convolve::fft_block(fft_in, fft_out, inverse);
+            }
+            if !inverse && stream.polar {
+                convolve::cartesian_to_polar(fft_out);
+            }
+        } else {
+            // Unknown kind: silence.
+            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        }
     } else if !command.output.is_null() {
-        // SAFETY: the title's output buffer holds one block of the stream.
+        // SAFETY: the title's output buffer holds `samples` floats.
         unsafe { std::ptr::write_bytes(command.output, 0, samples) };
     }
     let status = &mut *stream.status;

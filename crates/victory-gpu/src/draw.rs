@@ -520,6 +520,9 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// Variable Rate Shading: (base rate, pixel combiner, vertex combiner).
+    /// Kept for replay after a list cut and applied on the host list.
+    shading_rate: Option<(u32, u32, u32)>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -1620,6 +1623,11 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, rate: u32, pixel: u32, vertex: u32) {
+        self.shading_rate = Some((rate, pixel, vertex));
+        crate::draw::shading_rate(list, rate, pixel, vertex);
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -1660,6 +1668,9 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, pixel, vertex)) = self.shading_rate {
+            crate::draw::shading_rate(list, rate, pixel, vertex);
         }
     }
 
@@ -3377,6 +3388,10 @@ impl State {
                 // Under full-card / commit pressure, next-frame rechecks of
                 // streaming slots fought the same few textures every frame
                 // (late loads, ~3 fps). Keep the default four-frame gap then.
+                // Under full-card / commit pressure, next-frame rechecks of streaming
+                // slots fought the same few textures every frame: 184 late
+                // uploads and 12 GB of re-uploads in a 4-minute run, with the
+                // preparing thread at 27-37 ms. Keep the four-frame gap there.
                 if recheck_soon()
                     && room
                     && !crate::residency::pressured()
@@ -3916,6 +3931,30 @@ impl State {
         // barrier so later CS see prior stores (same idea as Sync GCR).
         if flags & (INVALIDATE_SCALAR_L1 | INVALIDATE_VECTOR_L1) != 0 {
             self.synced();
+            // SAFETY: open list; null-resource UAV barrier is the host global drain.
+            unsafe {
+                list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                }]);
+            }
+        } else if crate::pipeline::is_builder(self.pipeline as This) {
+            // Builder stages that do not carry INVALIDATE flags still write to
+            // title memory by address (globally-coherent UAV buffers on the
+            // host). Without an explicit barrier the GPU pipeline does not
+            // serialise stage N+1 against stage N's stores. A null-resource
+            // UAV barrier is the global drain covering every UAV the dispatch
+            // wrote, matching what INVALIDATE_VOLATILE_*_L1 gives on the console.
+            //
+            // This is what causes hard-hangs when the dynamic AS size race is
+            // open: a later stage reads a size slot that a prior stage has not
+            // finished writing. The barrier serialises all 52 builder stages
+            // regardless of which flags the title set.
             // SAFETY: open list; null-resource UAV barrier is the host global drain.
             unsafe {
                 list.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -6043,6 +6082,27 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
+    }
+}
+
+/// Applies Variable Rate Shading on the host list. The Xbox's
+/// `RSSetShadingRateX` takes a settings union; we use its combiner form (the
+/// title's common case) and forward the three values to PC's
+/// `RSSetShadingRate`. `rate`, `pixel` and `vertex` are already the host's
+/// `D3D12_SHADING_RATE` / `D3D12_SHADING_RATE_COMBINER` numbers.
+pub(crate) fn shading_rate(list: &HostList, rate: u32, pixel: u32, vertex: u32) {
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("SHADING RATE {rate} comb {pixel}/{vertex}")
+    });
+    use windows::Win32::Graphics::Direct3D12::*;
+    if let Ok(l5) = list.list.cast::<ID3D12GraphicsCommandList5>() {
+        let combiners = [
+            D3D12_SHADING_RATE_COMBINER(pixel as i32),
+            D3D12_SHADING_RATE_COMBINER(vertex as i32),
+        ];
+        // SAFETY: an open list; values are the enum numbers the title passed.
+        unsafe { l5.RSSetShadingRate(D3D12_SHADING_RATE(rate as i32), Some(combiners.as_ptr())) };
     }
 }
 

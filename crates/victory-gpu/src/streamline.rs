@@ -1778,7 +1778,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         // `VICTORY_FRAMEGEN_X=2..6`: frames shown for each one rendered (2 unless set), no more
         // than this card and driver generate (the state says how many: 5 on an RTX 50).
-        let mut generated = wanted.max(2) - 1;
+        // Off: 1 all the same. Streamline checks the count even with frame generation off and
+        // refuses one past this card's most (38, "invalid state"), which left the switch to off
+        // asked again at every present (5,823 refusals in the run of 2026-11-29 after 3x was
+        // asked from the menu on an RTX 40).
+        let mut generated = if on { wanted.max(2) - 1 } else { 1 };
         if on && generated > 1 {
             if let Some(get_state) = functions.dlssg_get_state {
                 let mut state = abi::DlssgState::default();

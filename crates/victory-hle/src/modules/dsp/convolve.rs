@@ -201,6 +201,47 @@ pub(super) fn layout(ir: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Forward FFT (inverse=false) or inverse FFT (inverse=true) of `frames` real
+/// samples. The input is zero-padded to N=2048 internally. Output is written
+/// as interleaved (re, im) pairs into `output`; the caller must provide at
+/// least `frames * 2` floats of space. Only the first `frames` complex bins
+/// are written (the rest are discarded).
+pub(super) fn fft_block(input: &[f32], output: &mut [f32], inverse: bool) {
+    let mut re = [0f32; N];
+    let mut im = [0f32; N];
+    for (i, &s) in input.iter().enumerate().take(N) {
+        re[i] = s;
+    }
+    fft().run(&mut re, &mut im, inverse);
+    let out_frames = (output.len() / 2).min(N);
+    for i in 0..out_frames {
+        output[2 * i]     = re[i];
+        output[2 * i + 1] = im[i];
+    }
+}
+
+/// Convert interleaved (re, im) pairs to (magnitude, phase) in-place.
+pub(super) fn cartesian_to_polar(data: &mut [f32]) {
+    let n = data.len() / 2;
+    for i in 0..n {
+        let re = data[2 * i];
+        let im = data[2 * i + 1];
+        data[2 * i]     = (re * re + im * im).sqrt();
+        data[2 * i + 1] = im.atan2(re);
+    }
+}
+
+/// Convert interleaved (magnitude, phase) pairs to (re, im) in-place.
+pub(super) fn polar_to_cartesian(data: &mut [f32]) {
+    let n = data.len() / 2;
+    for i in 0..n {
+        let mag   = data[2 * i];
+        let phase = data[2 * i + 1];
+        data[2 * i]     = mag * phase.cos();
+        data[2 * i + 1] = mag * phase.sin();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

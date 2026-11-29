@@ -352,11 +352,77 @@ pub(crate) fn builder_allowed() -> bool {
     })
 }
 
+/// `VICTORY_BVH_STATIC_ONLY=1`: hybrid mode in which the dynamic structure
+/// builder is allowed to run during the opening (so the static world's packed
+/// BVH structures can be rehydrated in-place by the builder's decompression
+/// stages) and is then suppressed once
+/// [`static_only_frames`] frames have elapsed.
+///
+/// After suppression the traversal programs (`CS_RaytracingResolve` etc.)
+/// continue to find hits in the static world BVH; dynamic structures have
+/// no acceleration structure and their rays miss. The `VICTORY_AMBIENT`
+/// fallback is not injected in this mode — traversal results are used as
+/// they are.
+///
+/// Requires `VICTORY_BVH_BUILDER=1`. Tune the window with
+/// `VICTORY_BVH_STATIC_ONLY_FRAMES=<n>` (default 600, roughly 10 s at 60 fps;
+/// must cover the opening's dehydration work).
+#[cfg(windows)]
+pub(crate) fn static_only_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_STATIC_ONLY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                frames = static_only_frames(),
+                "VICTORY_BVH_STATIC_ONLY=1: builder runs for the opening, then static world BVH only"
+            );
+        }
+        on
+    })
+}
+
+/// The frame at which [`static_only_requested`] suppresses the builder
+/// (`VICTORY_BVH_STATIC_ONLY_FRAMES`, default 600).
+#[cfg(windows)]
+fn static_only_frames() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_BVH_STATIC_ONLY_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(600)
+    })
+}
+
+/// Whether static-only mode is both requested and past its opening window:
+/// the dynamic builder is suppressed and the ambient stand-in should stay off.
+#[cfg(windows)]
+pub(crate) fn static_only_active() -> bool {
+    static_only_requested() && crate::frame::current() >= static_only_frames()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     if !builder_allowed() {
+        return false;
+    }
+    // Static-only mode: allow builder during the opening rehydration window,
+    // then suppress it so the static world BVH remains in place without
+    // per-frame dynamic rebuild pressure.
+    if static_only_active() {
+        static SAID: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                frame = crate::frame::current(),
+                "VICTORY_BVH_STATIC_ONLY=1: opening window elapsed; \
+                 dynamic builder suppressed — static world BVH in place, \
+                 dynamic structures will miss"
+            );
+        }
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -682,7 +748,34 @@ fn hand_out(
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
-        packet: [0; 8],
+        packet: {
+            let mut pkt = [0u32; 8];
+            // Fill the inline descriptor the title reads at object+0x10:
+            // bit 0 = IsWave32, bit 1 = HW GS present, bit 2 = HW HS present,
+            // bit 3 = Mesh stage present. Derived from each shader's native programs.
+            #[cfg(windows)]
+            {
+                use victory_shader::HwStage;
+                let mut flags = 0u32;
+                for shader in &shaders {
+                    if let Some(programs) = shader.programs() {
+                        for p in &programs {
+                            if !p.wave64 {
+                                flags |= 1; // IsWave32
+                            }
+                            match p.stage {
+                                HwStage::Gs => flags |= 1 << 1,
+                                HwStage::Hs => flags |= 1 << 2,
+                                HwStage::Ms => flags |= 1 << 3,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                pkt[0] = flags;
+            }
+            pkt
+        },
         #[cfg(windows)]
         host,
         #[cfg(windows)]

@@ -134,8 +134,16 @@ fn set() -> Set {
 
 /// Whether a stand-in is on (for the diffuse light or for reflections):
 /// set, and the title's rays find nothing.
+///
+/// In `VICTORY_BVH_STATIC_ONLY=1` mode, once the opening window has elapsed
+/// the dynamic builder is suppressed but the static world BVH remains in
+/// place and traversal results are real (not all-miss). The stand-in must
+/// stay off in that case so it does not overwrite the genuine indirect light
+/// the traversal programs produce from the static structures.
 pub(crate) fn on() -> bool {
-    (set() != Set::Off || specular().is_some()) && !crate::pipeline::builder_runs()
+    (set() != Set::Off || specular().is_some())
+        && !crate::pipeline::builder_runs()
+        && !crate::pipeline::static_only_active()
 }
 
 /// `VICTORY_AMBIENT_SPECULAR=<share>[,<sky>]`: reflections whose rays found

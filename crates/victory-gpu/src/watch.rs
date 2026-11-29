@@ -79,6 +79,83 @@ impl Journal {
             None => WHOLE,
         }
     }
+
+    /// Notes a whole page range written by `now`, keeping the ranges disjoint
+    /// and ordered. `next_asking` increases, so a new range supersedes any
+    /// older one it covers; a partial overlap leaves the older ends behind.
+    fn write_range(&mut self, first: usize, last: usize, now: u64) {
+        if first >= last {
+            return;
+        }
+        // `note(WHOLE)` used to drop any partial-write notes for these pages.
+        // A range write is the same: the whole pages were overwritten. The
+        // parts map holds only pages the kernel reported partly written, so
+        // this is a small retain, not a walk of the range.
+        self.parts.retain(|&page, _| page < first || page >= last);
+        let old = std::mem::take(&mut self.wrote);
+        let mut kept: Vec<(usize, usize, u64)> = Vec::with_capacity(old.len() + 1);
+        for (from, (to, at)) in old {
+            if to <= first || from >= last {
+                kept.push((from, to, at));
+                continue;
+            }
+            if from < first {
+                kept.push((from, first, at));
+            }
+            if last < to {
+                kept.push((last, to, at));
+            }
+        }
+        kept.push((first, last, now));
+        kept.sort_unstable_by_key(|r| r.0);
+        let mut joined: Vec<(usize, usize, u64)> = Vec::with_capacity(kept.len());
+        for range in kept {
+            if let Some(prev) = joined.last_mut()
+                && prev.1 == range.0
+                && prev.2 == range.2
+            {
+                prev.1 = range.1;
+            } else {
+                joined.push(range);
+            }
+        }
+        self.wrote = joined.into_iter().map(|(from, to, at)| (from, (to, at))).collect();
+    }
+
+    /// The pages of `[first, last)` last written at an asking, from the
+    /// per-page notes and the ranges of whole copies. Newest asking wins.
+    fn written_pages(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        let mut out: Vec<(usize, u64)> = self
+            .written
+            .range(first..last)
+            .map(|(&page, &at)| (page, at))
+            .collect();
+        // Only the ranges that touch the queried pages: the copy ranges can be
+        // hundreds of MB, but a refresh asks about a handful of pages.
+        let before = self
+            .wrote
+            .range(..first)
+            .next_back()
+            .map(|(from, (to, at))| (*from, *to, *at))
+            .filter(|(_, to, _)| *to > first);
+        let touching = before.into_iter().chain(
+            self.wrote
+                .range(first..last)
+                .map(|(from, (to, at))| (*from, *to, *at)),
+        );
+        for (from, to, at) in touching {
+            let lo = from.max(first);
+            let hi = to.min(last);
+            for page in lo..hi {
+                match out.binary_search_by_key(&page, |p| p.0) {
+                    Ok(at_i) if out[at_i].1 < at => out[at_i].1 = at,
+                    Err(at_i) => out.insert(at_i, (page, at)),
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Of the pages of a copy that were written after it took them (page number,
@@ -121,6 +198,12 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
+    /// Whole page ranges the title copied into its own memory: `[first, last)`
+    /// and the asking that wrote them. A 74 MiB copy is 18,944 pages; one
+    /// range keeps the journal write O(log n) instead of 18,944 inserts
+    /// under its lock (141 ms of a 5.8 fps frame).
+    /// First page → (last page, asking) of disjoint whole-copy ranges.
+    wrote: BTreeMap<usize, (usize, u64)>,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -144,6 +227,7 @@ struct Journal {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
+    wrote: BTreeMap::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -175,14 +259,149 @@ fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
     use std::sync::atomic::Ordering::Relaxed;
     let began = std::time::Instant::now();
     let got = f();
+    let ns = began.elapsed().as_nanos() as u64;
     WAITS[what][0].fetch_add(1, Relaxed);
-    WAITS[what][1].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+    WAITS[what][1].fetch_add(ns, Relaxed);
+    refresh_add(REFRESH_WAIT_BASE + what, ns);
     got
 }
 
 #[cfg(not(feature = "diagnostics"))]
-fn waited<T>(_: usize, f: impl FnOnce() -> T) -> T {
-    f()
+fn waited<T>(what: usize, f: impl FnOnce() -> T) -> T {
+    timed(REFRESH_WAIT_BASE + what, f)
+}
+
+/// The parts of buffer copies' refreshes (`Shadow::update`), in every
+/// build, in nanoseconds of all threads (bytes and counts where said):
+/// the frame line's "copies" is mostly these, and which part is slow was
+/// not known (run of 2026-11-30 01:09: 234.7 ms of refreshes a frame for
+/// 90 MB, the buffer copies themselves 1.8 ms). Read by [`refresh_parts_line`].
+pub(crate) mod refresh_part {
+    /// `Shadow::update_free`, all of it.
+    pub(crate) const ALL: usize = 0;
+    /// [`super::writes`]: what of the range was written.
+    pub(crate) const ASK: usize = 1;
+    /// Of that, the kernel's write watch (`GetWriteWatch`).
+    pub(crate) const KERNEL: usize = 2;
+    /// Of that, the guards (memory that is not write-watched).
+    pub(crate) const GUARD: usize = 3;
+    /// Of that, noting the answer in the journal (lock and notes).
+    pub(crate) const NOTE: usize = 4;
+    /// Finding the stale pages (`copy_stale` before its copies).
+    pub(crate) const SCAN: usize = 5;
+    /// The stale pages' copies (`take_all`), on the calling thread.
+    pub(crate) const TAKE_WALL: usize = 6;
+    /// The same, every part of it on every thread.
+    pub(crate) const TAKE: usize = 7;
+    /// Of that, reading title memory (`copy_mapped`).
+    pub(crate) const READ: usize = 8;
+    /// Whole copies of memory that is not watched.
+    pub(crate) const WHOLE: usize = 9;
+    /// Waiting for a change of mapping to end (anyone's).
+    pub(crate) const REMAP_WAIT: usize = 10;
+    /// Making lazily mapped title memory real before a kernel read.
+    pub(crate) const MATERIALIZE: usize = 11;
+    /// Reads of views the runtime keeps in its books alone.
+    pub(crate) const SOFT_READ: usize = 12;
+    /// Bytes copied whole (not watched).
+    pub(crate) const WHOLE_BYTES: usize = 17;
+    /// Bytes of stale pages copied.
+    pub(crate) const TAKE_BYTES: usize = 18;
+    /// Refreshes (count).
+    pub(crate) const COUNT: usize = 19;
+}
+
+/// Where [`waited`]'s four kinds go in [`REFRESH_TIMES`] (ranges held,
+/// journal read, journal noted in, guards): 13..=16.
+const REFRESH_WAIT_BASE: usize = 13;
+
+/// In every build, since the last line: write faults of the title's that
+/// opened a guarded block, and blocks we made read-only (all threads).
+static GUARD_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// See [`refresh_part`].
+pub(crate) static REFRESH_TIMES: [std::sync::atomic::AtomicU64; 20] = [const { std::sync::atomic::AtomicU64::new(0) }; 20];
+
+thread_local! {
+    /// This thread is inside a buffer copy's refresh ([`in_refresh`]): only
+    /// then do [`timed`] and [`refresh_add`] count, so that the texture
+    /// pass and the others that ask, read and wait the same way stay out.
+    static IN_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with this thread counted as inside a buffer copy's refresh.
+pub(crate) fn in_refresh<T>(f: impl FnOnce() -> T) -> T {
+    let was = IN_REFRESH.with(|r| r.replace(true));
+    let out = f();
+    IN_REFRESH.with(|r| r.set(was));
+    out
+}
+
+/// `f`'s result, its nanoseconds added to [`REFRESH_TIMES`]' place `i` if
+/// this thread is inside a refresh.
+#[inline]
+pub(crate) fn timed<T>(i: usize, f: impl FnOnce() -> T) -> T {
+    if !IN_REFRESH.with(std::cell::Cell::get) {
+        return f();
+    }
+    let started = std::time::Instant::now();
+    let out = f();
+    REFRESH_TIMES[i].fetch_add(started.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    out
+}
+
+/// Adds `n` to [`REFRESH_TIMES`]' place `i`, if inside a refresh.
+#[inline]
+pub(crate) fn refresh_add(i: usize, n: u64) {
+    if IN_REFRESH.with(std::cell::Cell::get) {
+        REFRESH_TIMES[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// [`REFRESH_TIMES`], taken, as a line for the log: per frame.
+pub(crate) fn refresh_parts_line(frames: f64) {
+    use refresh_part as p;
+    let v: [f64; 20] = std::array::from_fn(|i| REFRESH_TIMES[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    let [faults, guarded] =
+        [0, 1].map(|i| GUARD_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    if v[p::COUNT] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "guards per frame: {faults:.0} write faults of the title's opened a block, {guarded:.0} blocks made read-only; \
+         blocks written again and again rest {:.0} ms (VICTORY_GUARD_HOT, 0: off)",
+        hot().map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+    );
+    let ms = |i: usize| v[i] / 1e6 / frames;
+    let mb = |i: usize| v[i] / 1e6 / frames;
+    tracing::info!(
+        "refreshes of buffer copies per frame, ms of all threads (VICTORY refresh split): {:.0} refreshes, {:.1} ms in all; \
+         asking what was written {:.1} (write watch {:.1}, guards {:.1}, noting in the journal {:.1}); finding stale pages {:.1}; \
+         copying them {:.1} on the asking thread, {:.1} on all threads ({:.1} MB); reading title memory in these and the \
+         whole copies {:.1}; whole copies of unwatched memory {:.1} ({:.1} MB); waits: a change of mapping to end {:.1}, ranges held by another \
+         asking {:.1}, the journal to read {:.1}, to note in {:.1}, the guards {:.1}; making lazy views real {:.1}; reads of \
+         views in the runtime's books {:.1}",
+        v[p::COUNT] / frames,
+        ms(p::ALL),
+        ms(p::ASK),
+        ms(p::KERNEL),
+        ms(p::GUARD),
+        ms(p::NOTE),
+        ms(p::SCAN),
+        ms(p::TAKE_WALL),
+        ms(p::TAKE),
+        mb(p::TAKE_BYTES),
+        ms(p::READ),
+        ms(p::WHOLE),
+        mb(p::WHOLE_BYTES),
+        ms(p::REMAP_WAIT),
+        ms(REFRESH_WAIT_BASE),
+        ms(REFRESH_WAIT_BASE + 1),
+        ms(REFRESH_WAIT_BASE + 2),
+        ms(REFRESH_WAIT_BASE + 3),
+        ms(p::MATERIALIZE),
+        ms(p::SOFT_READ),
+    );
 }
 
 /// [`WAITS`], taken, for the log: per frame.
@@ -613,8 +832,18 @@ pub(crate) fn wrote(at: usize, len: usize) {
     // PR 410): answers older than the writes in them made every refresh
     // until the next asking copy the pages again.
     j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.note(page, WHOLE, now);
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    // A title copy of tens of MB is one contiguous write. Note it as one
+    // range: 74 MiB used to cost 18,944 BTreeMap inserts under the journal
+    // lock (141 ms in a 5.8 fps frame). Small copies keep the per-page note
+    // that the watchers and tests read directly.
+    const RANGE_FROM: usize = 64;
+    if last.saturating_sub(first) >= RANGE_FROM {
+        j.write_range(first, last, now);
+    } else {
+        for page in first..last {
+            j.note(page, WHOLE, now);
+        }
     }
     for (_, others) in elsewhere(at, len) {
         for other in others {
@@ -663,7 +892,7 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
     j.ahead
         .iter()
         .any(|&(a, b)| a <= first && last <= b)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+        .then(|| (j.ahead_asked, j.written_pages(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -679,7 +908,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written_pages(first, last) };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -704,7 +933,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    let pages = match if refused { None } else { timed(refresh_part::KERNEL, || kernel_written(first, last)) } {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -713,7 +942,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             }
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
-            let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
+            let written = timed(refresh_part::GUARD, || guard(first * PAGE, last * PAGE))
+                .map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -733,14 +963,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         let j = journal();
         return Some((next_asking(), of(&j)));
     }
-    let answer = {
+    let answer = timed(refresh_part::NOTE, || {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.note(page, parts, now);
         }
         (now, of(&j))
-    };
+    });
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
     // between.)
@@ -772,7 +1002,9 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         return false;
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        && j.written_pages(first, last)
+            .into_iter()
+            .all(|(page, write)| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -1623,10 +1855,19 @@ thread_local! {
     static HOT_IN_TEST: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+/// [`hot`] when `VICTORY_GUARD_HOT` is not given: off. On at 250 ms the
+/// guards' waits fell (50 to 5-16 ms a frame) but resting blocks were copied
+/// at every refresh, 200-370 MB a frame instead of 30-90, faults stayed at
+/// 350-650 a frame, and driving went from 17-21 fps to 10-14 (run of
+/// 2026-11-30 01:52 against 01:33).
+#[allow(dead_code)]
+const HOT_DEFAULT_MS: f64 = 0.0;
+
 /// How long a block the title writes again and again is left open
-/// (`VICTORY_GUARD_HOT=<milliseconds>`; off unless given, 50 when only
-/// `VICTORY_AB` names it, which turns it on and off): a block that a write
-/// fault opens within that time after its last rest ended rests that long.
+/// (`VICTORY_GUARD_HOT=<milliseconds>`; [`HOT_DEFAULT_MS`] unless given,
+/// `=0` off as before, 50 when only `VICTORY_AB` names it, which turns it on
+/// and off): a block that a write fault opens within that time after its
+/// last rest ended rests that long.
 ///
 /// Nearly every block a frame makes read-only is written again and faults:
 /// 321 to 1,017 blocks made read-only and 323 to 331 guard faults a frame
@@ -1645,12 +1886,17 @@ fn hot() -> Option<std::time::Duration> {
     {
         static HOT: std::sync::OnceLock<(std::time::Duration, Option<u32>)> = std::sync::OnceLock::new();
         let &(keep, _bit) = HOT.get_or_init(|| {
-            let ms = std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|ms| *ms > 0.0);
+            // Given (0: off), or [`HOT_DEFAULT_MS`]. Off, the guards were most
+            // of the refreshes in driving: 42.7 ms a frame guarding and 50.6
+            // ms waiting for the guards' lock of 79.7 ms of refreshes, at 8.8
+            // fps (run of 2026-11-30 01:33, "refresh split" lines); on, see
+            // [`HOT_DEFAULT_MS`].
+            let given = std::env::var("VICTORY_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
             #[cfg(feature = "diagnostics")]
             let bit = crate::ab::bit("VICTORY_GUARD_HOT");
             #[cfg(not(feature = "diagnostics"))]
             let bit = None;
-            let ms = ms.or(bit.map(|_| 50.0)).unwrap_or(0.0);
+            let ms = given.or(bit.map(|_| 50.0)).unwrap_or(HOT_DEFAULT_MS).max(0.0);
             (std::time::Duration::from_secs_f64(ms.min(1e6) / 1000.0), bit)
         });
         #[cfg(feature = "diagnostics")]
@@ -2137,6 +2383,7 @@ fn is_view(start: usize, end: usize) -> bool {
 fn protect(g: &mut Guards, from: usize, to: usize) {
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Taken, from, to, 0);
+    GUARD_COUNTS[1].fetch_add(to.saturating_sub(from) as u64, std::sync::atomic::Ordering::Relaxed);
     protect_here(g, from, to);
     cover(g, from, to);
 }
@@ -2481,22 +2728,18 @@ impl Drop for KernelWrite {
 /// copies of buffers and textures read through tables take them again);
 /// 2, the placed textures picked by index that lie under it are due again;
 /// 4, both also for reads to plain addresses when they have finished.
-/// Unset or `guards`: bit 1 alone. `0`: nothing, counted only (the default
-/// until run 199). `1`: bits 1 and 2. `slots`: bit 2 alone. `all`:
-/// everything.
-/// (Bit 1 by default: in every run 10,000 to 50,000 guarded blocks of host
-/// copies lay under such writes and kept the bytes from before; runs 197
-/// and 198 opened them, 9,766 and 10,796 blocks, with nothing worse for
-/// it. Bit 2 makes texture slots due and is the one that flooded the
-/// queue in an earlier form: still asked for by name.)
+/// Unset or `1`: bits 1 and 2 (open guarded blocks and mark already-uploaded
+/// placed texture slots due). `guards`: bit 1 alone. `0`: nothing, counted
+/// only. `slots`: bit 2 alone. `all`: everything.
 pub(crate) fn page_writes() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("VICTORY_PAGE_WRITES").as_deref().map(str::trim) {
         Ok("0") => 0,
+        Ok("guards") => 1,
         Ok("1") => 3,
         Ok("slots") => 2,
         Ok("all") => 7,
-        _ => 1,
+        _ => 3,
     })
 }
 
@@ -2547,8 +2790,40 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             open(&mut g, at, end);
         }
     }
-    // A placed texture there changed with no descriptor written.
+    // A placed texture there changed with no descriptor written. The title may
+    // have written it through a different virtual view of the same physical
+    // pages (GDK: textures are one contiguous region, views only reinterpret
+    // it): the SRV slots of every view of those pages must be made due too.
+    // Without this the slot that was uploaded keeps stale texels and is only
+    // caught by the slow fingerprint recheck (201 late uploads / 9 min).
     crate::descriptor::host::page_written(at, len);
+    if view_guard() && len > 0 {
+        // One fault can be reported for every 4 KiB page of a 2 MiB texture.
+        // Calling page_written for each alias page made 156-178 separate
+        // rehash passes a frame (118 GB declared written). Coalesce the
+        // aliases into contiguous runs first: page_written merges touching
+        // ranges, so one Dispatch covers the whole run.
+        let mut others: Vec<usize> = elsewhere(at, len)
+            .into_iter()
+            .flat_map(|(_, list)| list)
+            .collect();
+        others.sort_unstable();
+        others.dedup();
+        let mut run: Option<(usize, usize)> = None;
+        for other in others {
+            match run {
+                Some((_, ref mut end)) if *end == other => *end += BLOCK,
+                Some(done) => {
+                    crate::descriptor::host::page_written(done.0, done.1 - done.0);
+                    run = Some((other, other + BLOCK));
+                }
+                None => run = Some((other, other + BLOCK)),
+            }
+        }
+        if let Some(done) = run {
+            crate::descriptor::host::page_written(done.0, done.1 - done.0);
+        }
+    }
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
@@ -2676,16 +2951,27 @@ pub(crate) fn change_over() {
     if now.is_multiple_of(2) {
         return;
     }
-    let started = std::time::Instant::now();
-    while changes() == now && started.elapsed().as_millis() < 2 {
-        for _ in 0..50 {
-            std::hint::spin_loop();
+    timed(refresh_part::REMAP_WAIT, || {
+        let started = std::time::Instant::now();
+        while changes() == now && started.elapsed().as_millis() < 2 {
+            for _ in 0..50 {
+                std::hint::spin_loop();
+            }
         }
-    }
+    });
 }
 
 /// [`changes`], when no change is under way (or one has been for a second).
 fn change_done() -> u64 {
+    let now = changes();
+    if now.is_multiple_of(2) {
+        return now;
+    }
+    timed(refresh_part::REMAP_WAIT, change_done_waiting)
+}
+
+/// [`change_done`] once a change was found under way.
+fn change_done_waiting() -> u64 {
     let mut tries = 0;
     let mut started = None;
     loop {
@@ -3155,6 +3441,7 @@ pub(crate) fn install() {
             if opened != 0 {
                 g.opened(block);
                 drop(g);
+                GUARD_COUNTS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
@@ -3247,6 +3534,7 @@ mod parts_tests {
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
+            wrote: BTreeMap::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,

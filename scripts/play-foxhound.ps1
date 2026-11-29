@@ -170,7 +170,7 @@ $settings = @{
     # Textures: viewed mips (HELD_LEVELS unset), 16 ms a pass.
     # Catch-up on: cutscene faces/clothes clear in seconds, not minutes (CATCHUP_DUE=64 slots).
     # FILL=0 avoids a zero first fill during remap.
-    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '1'
+    VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '0'; VICTORY_TEXTURE_CATCHUP = '1'
     VICTORY_TEXTURE_CATCHUP_DUE = '64'
     VICTORY_TEXTURE_FILL = '0'
     VICTORY_TEXTURE_STAGE_MS = '128'; VICTORY_LEVELS_ON_DEMAND = '0'; VICTORY_DSP_CONVOLVE = '0'
@@ -312,6 +312,9 @@ foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('victory-nvidia-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
+# Warnings and errors alone, each kind at most once a minute, and a summary of them (-ozet.txt) beside it.
+$env:VICTORY_LOG_IMPORTANT = $log -replace '\.log$', '-onemli.log'
+Write-Host "Short log: $env:VICTORY_LOG_IMPORTANT"
 $writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build preload=$preload switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"

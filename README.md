@@ -293,6 +293,27 @@ and with `CS_CollectTriangles_Meshlets` left out on wave32 hosts:
 `victory warm` after a play session cuts the cold stutter on the next start.
 foxhound's own 4070 SUPER numbers remain in `docs/README-foxhound.md`.
 
+### GDK shim work (2026-11-29)
+
+`cargo check --workspace --all-targets` passes.
+
+**Done** — ResourceBarrierX 56 B; OMSetSampleMaskX; XG/resource 64 KB layout;
+DXGI formats 189/190/191 stand-ins; device slots 130/133; CheckFeatureSupport
+OPTIONS1/5/6/7/8; pipeline packet flags; VRS host call; `WorkingSetSize`;
+black-texture/VRAM/FPS guard (unsafe levels are staged untouched, not detiled
+from foreign memory); writes through an alias view now mark every view's
+texture slot due, coalesced into runs; empty shadow refreshes are culled in 96-span worker batches after the
+write-watch asking (never scanned on the submitting thread); large title
+copies are journaled as one page range, not one entry per 4 KiB page;
+DStorage slots 5/7/9/10/11;
+ACP 14/19/27; stereo/512-frame convolution, FFT/IFFT; stale tests fixed.
+
+**Not done** — real GPU queries (CPU-timeline values); SHAPE SRC/EQComp/FiltVol;
+per-mip/slice twin copies.
+
+**Not applicable here** — GS/HS/DS (mesh path is used); fmod/WASAPI bypasses
+SHAPE; twin path is 29 test-only draws; 2 `indirect.rs` tests already fail on HEAD.
+
 What is known to be wrong:
 
 - **No ray tracing by default.** Title BVH (`XboxBvhBuilder.dll`, not XDXR) is

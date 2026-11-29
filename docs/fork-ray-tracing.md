@@ -102,6 +102,8 @@ after it was given them as an unordered access view.
 |---|---|
 | `VICTORY_BVH_BUILDER=1` | the builder's stages run (off by default; `-RayTracing` / F1) |
 | `DispatchX` `INVALIDATE_VOLATILE_*_L1` | host UAV after that dispatch (builder stage coherency; always on) |
+| `VICTORY_BVH_STATIC_ONLY=1` | hybrid mode: builder runs during the opening rehydration window, then is suppressed; static world BVH stays in place, dynamic structures miss; `VICTORY_AMBIENT` stand-in stays off; requires `VICTORY_BVH_BUILDER=1` |
+| `VICTORY_BVH_STATIC_ONLY_FRAMES=<n>` | frames the opening window lasts before the builder is suppressed (default 600, ~10 s at 60 fps; must cover all dehydration work) |
 | `VICTORY_BVH_FENCES=0` | no fences around the builder's buffer atomics (beloooo's 72e748ea has them too) |
 | `VICTORY_BVH_SIZES_WAIT=1` / `=0` | force whole-submission settle on size-ask / off; unset = on when builder is allowed (slot poison + size pull still run) |
 | `VICTORY_BVH_BOUNDS=0` | the builder's accesses are not bounded |

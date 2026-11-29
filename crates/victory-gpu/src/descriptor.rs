@@ -12,6 +12,10 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod repeats;
+#[cfg(windows)]
+pub(crate) mod cache;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -1019,7 +1023,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1718,6 +1722,14 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    if let Some(desc) = words(desc) {
+        record(handle, View::ConsoleSampler(desc));
+    }
+}
+
+/// Device method 0x410. `D3D12XBOX_SAMPLER_DESC2` shares the same hardware
+/// register layout as the extended Xbox sampler desc; forward to the same path.
+pub(crate) extern "system" fn create_sampler2(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }

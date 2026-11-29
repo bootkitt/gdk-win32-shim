@@ -3955,6 +3955,8 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            // (Counted to the end of this making: `VICTORY_VIEW_REPEATS=1`.)
+            let _repeat = super::repeats::probe(key, &view);
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4576,12 +4578,9 @@ fn buffer_srv(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
-    };
+    host()?;
+    // Made, or copied from the cache (`VICTORY_VIEW_CACHE=1`).
+    super::cache::srv(&shadow.buffer, &desc, at);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -4592,12 +4591,9 @@ fn buffer_srv(
                 StructureByteStride: 0,
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
             };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
+            super::cache::srv(&shadow.buffer, &desc, twin);
+            // SAFETY: a live buffer.
+            let start = unsafe { shadow.buffer.GetGPUVirtualAddress() } + first * 4;
             if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -4699,12 +4695,9 @@ fn buffer_uav(
         );
         return None;
     }
-    let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
-    };
+    host()?;
+    // Made, or copied from the cache (`VICTORY_VIEW_CACHE=1`).
+    super::cache::uav(&shadow.buffer, &desc, at);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
@@ -4716,12 +4709,9 @@ fn buffer_uav(
                 CounterOffsetInBytes: 0,
                 Flags: D3D12_BUFFER_UAV_FLAG_RAW,
             };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
+            super::cache::uav(&shadow.buffer, &desc, twin);
+            // SAFETY: a live buffer.
+            let start = unsafe { shadow.buffer.GetGPUVirtualAddress() } + first * 4;
             if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
@@ -4909,12 +4899,11 @@ fn make_twinned(
                 BufferLocation: gpu,
                 SizeInBytes: constant_bytes(size),
             };
-            // SAFETY: slots of our heap; the range lies in the host copy.
-            unsafe {
-                device.CreateConstantBufferView(Some(&desc), at);
-                if let Some(twin) = twin {
-                    device.CreateConstantBufferView(Some(&desc), twin);
-                }
+            // Made, or copied from the cache (`VICTORY_VIEW_CACHE=1`); the
+            // range lies in the host copy.
+            super::cache::cbv(&shadow.buffer, &desc, at);
+            if let Some(twin) = twin {
+                super::cache::cbv(&shadow.buffer, &desc, twin);
             }
             Some(Some(shadow.buffer.clone()))
         }

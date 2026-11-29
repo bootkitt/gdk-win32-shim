@@ -4015,8 +4015,18 @@ impl Shadow {
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
+        use crate::watch::{refresh_add, refresh_part as part, timed};
+        crate::watch::in_refresh(|| {
+            refresh_add(part::COUNT, 1);
+            timed(part::ALL, || self.update_free_counted(from, to))
+        })
+    }
+
+    /// [`Shadow::update_free`], its parts counted.
+    fn update_free_counted(&self, from: usize, to: usize) -> usize {
+        use crate::watch::{refresh_add, refresh_part as part, timed};
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            if let Some((now, written)) = timed(part::ASK, || crate::watch::writes(from, to, true)) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
@@ -4036,7 +4046,8 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        timed(part::WHOLE, || self.copy(from, to));
+        refresh_add(part::WHOLE_BYTES, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -4103,6 +4114,7 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let scanning = std::time::Instant::now();
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -4154,7 +4166,10 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
-        let bytes = self.take_all(runs);
+        // (The `copied` lock is held over the copies, as before.)
+        crate::watch::refresh_add(crate::watch::refresh_part::SCAN, scanning.elapsed().as_nanos() as u64);
+        let bytes = crate::watch::timed(crate::watch::refresh_part::TAKE_WALL, || self.take_all(runs));
+        crate::watch::refresh_add(crate::watch::refresh_part::TAKE_BYTES, bytes as u64);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -4173,9 +4188,10 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        use crate::watch::{refresh_part as part, timed};
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
-                self.take(from, to, known);
+                timed(part::TAKE, || self.take(from, to, known));
             }
             return bytes;
         }
@@ -4195,7 +4211,7 @@ impl Shadow {
             // the borrow of `self` ends. The parts lie apart.
             let this = unsafe { &*(this as *const Shadow) };
             let (from, to, known) = parts[i];
-            this.take(from, to, known);
+            crate::watch::in_refresh(|| timed(part::TAKE, || this.take(from, to, known)));
         });
         bytes
     }
@@ -4299,7 +4315,9 @@ impl Shadow {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                crate::watch::timed(crate::watch::refresh_part::READ, || {
+                    crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                });
                 // SAFETY: inside the mapping of the copy's CPU side, which
                 // nothing else reads or writes there (the card copies from
                 // it): no shader's range holds it, and the parts of a
@@ -4341,7 +4359,9 @@ impl Shadow {
                 crate::host::upcheck::note(self.id, a, &was, &self.card_held(a, b - a));
             });
         } else {
-            crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            crate::watch::timed(crate::watch::refresh_part::READ, || {
+                crate::host::copy_mapped(at, from as *const u8, to - from, false);
+            });
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);

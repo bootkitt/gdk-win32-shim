@@ -181,15 +181,17 @@ extern "system" fn create_status_array(
     put(out, array)
 }
 
-/// The queue's description: as in 2020 (source type, capacity, priority,
-/// name), plus a field the title sets to 1.
+/// The queue's description: DSTORAGE_QUEUE_DESC1 layout (source type,
+/// capacity, priority, name, options). The options u64 carries
+/// AutoSubmitDisabled in bit 0.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct QueueDesc {
     source_type: u64,
     capacity: u16,
     priority: i8,
     name: *const c_char,
-    unknown: u64,
+    options: u64,
 }
 
 extern "system" fn create_queue(
@@ -208,7 +210,7 @@ extern "system" fn create_queue(
         capacity = desc.capacity,
         priority = desc.priority,
         name,
-        unknown = desc.unknown,
+        options = desc.options,
         iid = iid_text(iid),
         "dstorage: queue"
     );
@@ -218,12 +220,12 @@ extern "system" fn create_queue(
     let mut lanes = scheduler.lock();
     let id = lanes.next_id;
     lanes.next_id += 1;
-    let lane = Lane::new(desc.priority, desc.capacity);
+    let lane = Lane::new(desc.priority, desc.capacity, desc.options & 1 != 0);
     lanes.lanes.insert(id, lane);
     drop(lanes);
     put(
         out,
-        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id }),
+        Instance::create(Object::new("dstorage queue", &QUEUE_VTABLE), Queue { id, desc: *desc }),
     )
 }
 
@@ -516,6 +518,8 @@ static STATUS_VTABLE: Methods<5> = Methods([
 /// A queue object: its lane in the scheduler.
 struct Queue {
     id: u64,
+    /// Creation description, reported by `Query` (DSTORAGE_QUEUE_INFO.Desc).
+    desc: QueueDesc,
 }
 
 impl Drop for Queue {
@@ -578,15 +582,29 @@ struct Lane {
     /// not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, Read)>,
     statuses: VecDeque<(u64, Status)>,
+    /// Fence writes waiting for prior reads in this queue to complete.
+    signals: VecDeque<(u64, Signal)>,
     running: BTreeSet<u64>,
     failures: BTreeMap<u64, HRESULT>,
+    /// Count of failures since the last RetrieveErrorRecord call.
+    failure_count: u32,
+    /// The first failure since the last RetrieveErrorRecord call.
+    first_failure_hr: HRESULT,
+    /// Windows event handle (as usize) set when a request fails; 0 = not created.
+    error_event: usize,
     closed: bool,
+    /// Title created this queue with AutoSubmitDisabled=1 (DSTORAGE_QUEUE_OPTIONS
+    /// bit 0). When set the shim must not auto-submit on full; it blocks instead.
+    no_auto_submit: bool,
 }
 
 // SAFETY: requests point into title memory and our own objects, which stay
 // valid until the title has seen them complete; status arrays count their
 // references atomically.
 unsafe impl Send for Lane {}
+// SAFETY: Signal.fence is a raw pointer into title memory; the title holds
+// the fence alive until it has been signalled.
+unsafe impl Send for Signal {}
 
 /// A read a worker runs.
 struct Job {
@@ -870,12 +888,57 @@ impl Lanes {
         })
     }
 
-    fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
+    /// Cancels previously enqueued (but not yet started) reads whose tag matches
+/// `(tag & mask) == value`. Cancelled reads complete as success without writing
+/// data and are not reported as failures. Returns the number cancelled.
+fn cancel_by_tag(&mut self, id: u64, mask: u64, value: u64) -> usize {
+    let Some(lane) = self.lanes.get_mut(&id) else {
+        return 0;
+    };
+    let mut cancelled_count = 0usize;
+    // Unsubmitted commands: remove matching reads.
+    lane.unsubmitted.retain(|cmd| {
+        if let Command::Read(read) = cmd
+            && read.request.tag & mask == value
+        {
+            cancelled_count += 1;
+            false
+        } else {
+            true
+        }
+    });
+    // Submitted reads not yet started: record their sequence numbers.
+    let seqs: Vec<u64> = lane
+        .reads
+        .iter()
+        .filter(|(_, read)| read.request.tag & mask == value)
+        .map(|(seq, _)| *seq)
+        .collect();
+    lane.reads.retain(|(seq, _)| !seqs.contains(seq));
+    cancelled_count + seqs.len()
+}
+
+fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
+                // Track the first failure since the last RetrieveErrorRecord call
+                // and signal the error event so the title can retrieve it.
+                lane.failure_count = lane.failure_count.saturating_add(1);
+                if lane.failure_count == 1 {
+                    lane.first_failure_hr = hr;
+                }
+                if lane.error_event != 0 {
+                    #[cfg(windows)]
+                    // SAFETY: error_event is a valid Windows event handle created by us.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::SetEvent(
+                            lane.error_event as *mut std::ffi::c_void,
+                        );
+                    }
+                }
             }
             lane.flush();
         }
@@ -912,6 +975,7 @@ impl Lanes {
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => lane.statuses.push_back((seq, status)),
+                Command::Signal(sig) => lane.signals.push_back((seq, sig)),
             }
         }
         lane.flush();
@@ -919,7 +983,7 @@ impl Lanes {
 }
 
 impl Lane {
-    fn new(priority: i8, capacity: u16) -> Lane {
+    fn new(priority: i8, capacity: u16, no_auto_submit: bool) -> Lane {
         Lane {
             class: priority.clamp(-1, 1).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
@@ -927,39 +991,55 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
+            signals: VecDeque::new(),
             running: BTreeSet::new(),
             failures: BTreeMap::new(),
+            failure_count: 0,
+            first_failure_hr: S_OK,
+            error_event: 0,
             closed: false,
+            no_auto_submit,
         }
     }
 
     /// Requests and status entries held, submitted or not.
     fn entries(&self) -> usize {
-        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.running.len()
+        self.unsubmitted.len() + self.reads.len() + self.statuses.len() + self.signals.len() + self.running.len()
     }
 
-    /// Writes the status entries whose earlier reads have all finished.
+    /// Writes the status entries and signals the fences whose earlier reads
+    /// have all finished.
     fn flush(&mut self) {
-        while let Some(&(seq, _)) = self.statuses.front() {
-            let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
-                return;
-            }
-            let Some((_, status)) = self.statuses.pop_front() else {
-                return;
+        loop {
+            // Find the earliest pending notification (status or signal).
+            let status_seq = self.statuses.front().map(|s| s.0);
+            let signal_seq = self.signals.front().map(|s| s.0);
+            let next_seq = match (status_seq, signal_seq) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => return,
             };
-            let later = self.failures.split_off(&seq);
-            let first = std::mem::replace(&mut self.failures, later)
-                .into_values()
-                .next();
-            if stream_log::on() {
-                let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
-                status.written().store(at, Ordering::Relaxed);
+            // Block if any earlier read is still pending.
+            let waiting = self.reads.front().map(|r| r.0);
+            if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < next_seq) {
+                return;
             }
-            status
-                .entry()
-                .store(first.unwrap_or(S_OK), Ordering::Release);
+            if status_seq == Some(next_seq) {
+                let Some((seq, status)) = self.statuses.pop_front() else { return; };
+                let later = self.failures.split_off(&seq);
+                let first = std::mem::replace(&mut self.failures, later)
+                    .into_values()
+                    .next();
+                if stream_log::on() {
+                    let at = stream_log::now();
+                    stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                    status.written().store(at, Ordering::Relaxed);
+                }
+                status.entry().store(first.unwrap_or(S_OK), Ordering::Release);
+            } else if signal_seq == Some(next_seq) {
+                let Some((_, sig)) = self.signals.pop_front() else { return; };
+                victory_gpu::fence::signal_fence(sig.fence, sig.value);
+            }
         }
     }
 }
@@ -990,6 +1070,7 @@ fn close_lane(id: u64) {
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays
+    let error_event = lane.error_event;
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -997,6 +1078,12 @@ fn close_lane(id: u64) {
             .unwrap_or_else(|e| e.into_inner());
     }
     lanes.lanes.remove(&id);
+    // Close the error event handle after the lane is fully gone.
+    if error_event != 0 {
+        #[cfg(windows)]
+        // SAFETY: we created this event handle and nobody else will use it after close.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(error_event as *mut std::ffi::c_void) };
+    }
     scheduler.finished.notify_all();
 }
 
@@ -1038,6 +1125,16 @@ const PAGE: usize = 64 * 1024;
 enum Command {
     Read(Read),
     Status(Status),
+    /// A fence write enqueued after earlier reads: signals the fence once all
+    /// preceding requests in this queue have finished.
+    Signal(Signal),
+}
+
+/// An enqueued fence write (`EnqueueSignal`).
+struct Signal {
+    /// Raw pointer to the title's fence object (a `*mut Fence` / `This`).
+    fence: *mut std::ffi::c_void,
+    value: u64,
 }
 
 /// An enqueued request, and what the trace knows of it.
@@ -1121,7 +1218,7 @@ fn trace_batch(queue: u64, commands: &[Command], early: bool) {
     let reads = || {
         commands.iter().filter_map(|c| match c {
             Command::Read(read) => Some(read),
-            Command::Status(_) => None,
+            Command::Status(_) | Command::Signal(_) => None,
         })
     };
     let (mut to_pages, mut filled, mut empty) = (0, 0, 0);
@@ -1274,6 +1371,153 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
     queue(this, Command::Read(Read { request, note }));
 }
 
+/// `EnqueueSignal(fence, value)`: enqueues a fence write that fires once all
+/// earlier requests in this queue have completed. Slot 5 of the queue vtable.
+extern "system" fn enqueue_signal(this: QueueRef, fence: *mut std::ffi::c_void, value: u64) {
+    if fence.is_null() {
+        return;
+    }
+    queue(this, Command::Signal(Signal { fence, value }));
+}
+
+/// `Query(info)`: fills DSTORAGE_QUEUE_INFO — the creation description, the
+/// number of free slots (one is reserved, as on the console) and how many
+/// more entries until an automatic submission. Slot 11 of the queue vtable.
+extern "system" fn query(this: QueueRef, info: *mut std::ffi::c_void) {
+    if info.is_null() {
+        return;
+    }
+    let id = unsafe { &*this }.state.id;
+    let desc = unsafe { &*this }.state.desc;
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get(&id) else {
+        return;
+    };
+    let used = lane.entries() as u32;
+    let capacity = lane.capacity as u32;
+    let empty = capacity.saturating_sub(used + 1).min(u16::MAX as u32) as u16;
+    // The console auto-submits at half the capacity. With AutoSubmitDisabled
+    // there is no such threshold; report max as "never".
+    let until = if lane.no_auto_submit {
+        u16::MAX
+    } else {
+        (capacity / 2).saturating_sub(used).min(u16::MAX as u32) as u16
+    };
+    drop(lanes);
+    // SAFETY: the title passes a DSTORAGE_QUEUE_INFO buffer: Desc followed by
+    // the two u16 counts. Desc is copied verbatim from creation.
+    unsafe {
+        let base = info.cast::<u8>();
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(&desc).cast::<u8>(),
+            base,
+            std::mem::size_of::<QueueDesc>(),
+        );
+        let words = base.add(std::mem::size_of::<QueueDesc>()).cast::<u16>();
+        words.write_unaligned(empty);
+        words.add(1).write_unaligned(until);
+    }
+}
+
+/// `CancelRequestsWithTag(mask, value)`: cancels previously enqueued reads
+/// whose tag matches `(tag & mask) == value`. Slot 7 of the queue vtable.
+/// Cancelled reads complete as success without writing data.
+extern "system" fn cancel_requests_with_tag(this: QueueRef, mask: u64, value: u64) {
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let id = unsafe { &*this }.state.id;
+    let mut lanes = scheduler.lock();
+    let count = lanes.cancel_by_tag(id, mask, value);
+    drop(lanes);
+    scheduler.work.notify_all();
+    tracing::debug!(count, mask, value, "dstorage: cancelled requests by tag");
+}
+
+/// `GetErrorEvent()`: returns a Windows event the title waits on when a
+/// request fails. The event is created on first call and reused afterwards.
+/// Slot 9 of the queue vtable.
+extern "system" fn get_error_event(this: QueueRef) -> *mut std::ffi::c_void {
+    let Some(scheduler) = scheduler() else {
+        return std::ptr::null_mut();
+    };
+    let id = unsafe { &*this }.state.id;
+    let mut lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        return std::ptr::null_mut();
+    };
+    #[cfg(windows)]
+    if lane.error_event == 0 {
+        // SAFETY: a manual-reset, initially non-signalled event; owned by the lane.
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::CreateEventW(
+                std::ptr::null(),
+                1,
+                0,
+                std::ptr::null(),
+            )
+        };
+        lane.error_event = handle as usize;
+    }
+    drop(lanes);
+    #[cfg(not(windows))]
+    let _ = id;
+    lane_event(this) as *mut std::ffi::c_void
+}
+
+/// Helper to re-read the event handle after dropping the scheduler lock.
+fn lane_event(this: QueueRef) -> usize {
+    let Some(scheduler) = scheduler() else {
+        return 0;
+    };
+    let id = unsafe { &*this }.state.id;
+    let lanes = scheduler.lock();
+    lanes.lanes.get(&id).map_or(0, |l| l.error_event)
+}
+
+/// `RetrieveErrorRecord(record)`: fills the first fields of DSTORAGE_ERROR_RECORD
+/// (FailureCount, first failure's HRESULT and CommandType) and clears them for
+/// the next error. Slot 10 of the queue vtable.
+extern "system" fn retrieve_error_record(this: QueueRef, record: *mut std::ffi::c_void) {
+    if record.is_null() {
+        return;
+    }
+    let Some(scheduler) = scheduler() else {
+        return;
+    };
+    let id = unsafe { &*this }.state.id;
+    let mut lanes = scheduler.lock();
+    let Some(lane) = lanes.lanes.get_mut(&id) else {
+        return;
+    };
+    let count = lane.failure_count;
+    let hr = lane.first_failure_hr;
+    // SAFETY: the title passes a DSTORAGE_ERROR_RECORD-sized buffer.
+    unsafe {
+        // DSTORAGE_ERROR_RECORD: FailureCount (u32), then FirstFailure.HResult
+        // (HRESULT). CommandType stays 0 (NONE) — the shortcut record only
+        // carries the HRESULT; the rest of the union is zeroed.
+        std::ptr::write_bytes(record, 0, 64);
+        record.cast::<u32>().write_unaligned(count);
+        record.cast::<i32>().add(1).write_unaligned(hr);
+    }
+    lane.failure_count = 0;
+    lane.first_failure_hr = S_OK;
+    // Reset the event so the next failure signals it again.
+    #[cfg(windows)]
+    if lane.error_event != 0 {
+        // SAFETY: valid event handle we created.
+        unsafe {
+            windows_sys::Win32::System::Threading::ResetEvent(
+                lane.error_event as *mut std::ffi::c_void,
+            );
+        }
+    }
+}
+
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
     // SAFETY: the title passes an array we created (null tolerated).
     let Some(entries) = (unsafe { array.as_ref() }).map(|a| &a.state.entries) else {
@@ -1323,7 +1567,11 @@ fn queue(this: QueueRef, command: Command) {
         if lane.entries() + 1 < lane.capacity.max(2) {
             break;
         }
-        if !lane.unsubmitted.is_empty() && lane.reads.is_empty() && lane.running.is_empty() {
+        if !lane.no_auto_submit
+            && !lane.unsubmitted.is_empty()
+            && lane.reads.is_empty()
+            && lane.running.is_empty()
+        {
             tracing::warn!(
                 queue = id,
                 commands = lane.unsubmitted.len(),
@@ -1745,13 +1993,13 @@ static QUEUE_VTABLE: Methods<12> = Methods([
     release::<Queue> as *const (),
     enqueue_request as *const (), // 0x18
     enqueue_status as *const (),  // 0x20
-    missing::<5> as *const (),    // 0x28 (2020: fence signal)
+    enqueue_signal as *const (),  // 0x28 EnqueueSignal
     submit as *const (),          // 0x30
-    missing::<7> as *const (),    // 0x38 (2020: cancel by tag)
+    cancel_requests_with_tag as *const (), // 0x38 CancelRequestsWithTag
     close as *const (),           // 0x40
-    missing::<9> as *const (),    // 0x48 (2020: error event)
-    missing::<10> as *const (),   // 0x50 (2020: error record)
-    missing::<11> as *const (),   // 0x58 (2020: queue info)
+    get_error_event as *const (),      // 0x48 GetErrorEvent
+    retrieve_error_record as *const (), // 0x50 RetrieveErrorRecord
+    query as *const (),                // 0x58 Query (DSTORAGE_QUEUE_INFO)
 ]);
 
 pub(crate) fn module() -> HleModule {
@@ -1818,7 +2066,7 @@ mod tests {
             capacity: 0x80,
             priority: 0,
             name: c"test".as_ptr(),
-            unknown: 1,
+            options: 0,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -1897,7 +2145,7 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Request, source), 0x20);
         assert_eq!(std::mem::offset_of!(Request, source_size), 0x30);
         assert_eq!(std::mem::offset_of!(Request, name), 0x40);
-        assert_eq!(std::mem::offset_of!(QueueDesc, unknown), 0x18);
+        assert_eq!(std::mem::offset_of!(QueueDesc, options), 0x18);
     }
 
     fn compress_zlib(plain: &[u8]) -> Vec<u8> {
@@ -2042,7 +2290,7 @@ mod tests {
             capacity: 4,
             priority: 1,
             name: c"small".as_ptr(),
-            unknown: 1,
+            options: 0,
         };
         let mut queue = std::ptr::null_mut();
         assert_eq!(create(factory(), &desc, std::ptr::null(), &mut queue), S_OK);
@@ -2233,9 +2481,9 @@ mod tests {
     #[test]
     fn priorities_share_by_bytes_about_tenfold() {
         let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 4096));
-        l.lanes.insert(1, Lane::new(1, 4096));
-        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
+        l.lanes.insert(0, Lane::new(0, 4096, false));
+        l.lanes.insert(1, Lane::new(1, 4096, false));
+        l.lanes.insert(2, Lane::new(2, 4096, false)); // real-time: as high
         for _ in 0..400 {
             for id in 0..3 {
                 read(&mut l, id, 0, 4096);
@@ -2257,7 +2505,7 @@ mod tests {
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
         let mut l = lanes(100);
-        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(0, Lane::new(0, 64, false));
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, 0, 1000); // raw: straight to its destination
@@ -2279,7 +2527,7 @@ mod tests {
     #[test]
     fn a_status_waits_for_every_earlier_read() {
         let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 64));
+        l.lanes.insert(0, Lane::new(0, 64, false));
         let array = status_array(2).cast::<Instance<StatusArray>>();
         let status = |index| {
             add_ref_instance(array);
